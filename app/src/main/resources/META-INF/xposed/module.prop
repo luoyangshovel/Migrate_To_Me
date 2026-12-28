@@ -1,0 +1,6 @@
+# libxposed API 102 module properties (Xposed API levels, not Android SDK levels)
+minApiVersion=102
+targetApiVersion=102
+# Static scope: only packages declared in META-INF/xposed/scope.list can be checked in LSPosed manager.
+# Checked packages from scope.list all receive the generic root gate + silent permission grant code.
+staticScope=true

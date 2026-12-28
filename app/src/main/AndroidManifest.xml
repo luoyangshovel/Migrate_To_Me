@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!--
+      libxposed modern API (API 102) module identification:
+      LSPosed / libxposed v2+ identifies modern modules by
+        META-INF/xposed/module.prop
+        META-INF/xposed/java_init.list
+        META-INF/xposed/scope.list
+      and takes the module display name/description from android:label and
+      android:description below. Legacy <meta-data android:name="xposedmodule" .../>
+      declarations are intentionally OMITTED so no framework tries to load this APK
+      through the legacy de.robv.android.xposed path.
+
+      Note on permissions: our hook code executes inside the TARGET app's process
+      (com.coloros.backuprestore), so runtime permissions for forceStopPackage /
+      killBackgroundProcesses are checked against the TARGET's UID and manifest,
+      not this module APK's manifest. Declaring them here would have no effect.
+    -->
+    <application
+        android:allowBackup="false"
+        android:description="@string/module_description"
+        android:hasCode="true"
+        android:label="@string/app_name" />
+
+</manifest>
