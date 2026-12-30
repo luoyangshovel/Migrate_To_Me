@@ -69,7 +69,8 @@ public class RootSmsWriter {
 
             boolean verbose = args.length >= 3 && "verbose".equals(args[2]);
             boolean[] okOut = verbose ? new boolean[ops == null ? 0 : ops.size()] : null;
-            int applied = applyOps(provider, applyBatch, attr, authority, ops, okOut);
+            Uri[] uriOut = verbose ? new Uri[ops == null ? 0 : ops.size()] : null;
+            int applied = applyOps(provider, applyBatch, attr, authority, ops, okOut, uriOut);
             int total = ops == null ? 0 : ops.size();
             if (verbose) {
                 StringBuilder sb = new StringBuilder("MTM_SMS_OK=");
@@ -82,6 +83,12 @@ public class RootSmsWriter {
                     }
                 }
                 System.out.println(sb.toString());
+                StringBuilder us = new StringBuilder("MTM_SMS_URIS=");
+                for (int i = 0; i < uriOut.length; i++) {
+                    if (i > 0) us.append('|');
+                    if (uriOut[i] != null) us.append(uriOut[i].toString());
+                }
+                System.out.println(us.toString());
             }
             System.out.println("MTM_SMS_RESULT=" + applied + "/" + total);
             System.exit(0);
@@ -123,47 +130,55 @@ public class RootSmsWriter {
     }
 
     private static int applyOps(Object provider, Method applyBatch, Object attr, String authority, ArrayList<ContentProviderOperation> ops) {
-        return applyOps(provider, applyBatch, attr, authority, ops, null);
+        return applyOps(provider, applyBatch, attr, authority, ops, null, null);
     }
 
-    private static int applyOps(Object provider, Method applyBatch, Object attr, String authority, ArrayList<ContentProviderOperation> ops, boolean[] okOut) {
+    private static int applyOps(Object provider, Method applyBatch, Object attr, String authority, ArrayList<ContentProviderOperation> ops, boolean[] okOut, Uri[] uriOut) {
         if (ops == null || ops.isEmpty()) return 0;
-        int applied = 0;
-        boolean loggedFirstError = false;
-        for (int i = 0; i < ops.size(); i += 150) {
-            ArrayList<ContentProviderOperation> chunk = new ArrayList<>(ops.subList(i, Math.min(ops.size(), i + 150)));
-            try {
-                ContentProviderResult[] r = (ContentProviderResult[]) applyBatch.invoke(provider, attr, authority, chunk);
-                if (r != null) {
-                    applied += r.length;
-                    if (okOut != null) {
-                        for (int j = 0; j < r.length && i + j < okOut.length; j++) {
-                            if (r[j] != null && r[j].uri != null) okOut[i + j] = true;
-                        }
-                    }
-                }
-            } catch (Throwable chunkErr) {
-                if (!loggedFirstError) {
-                    loggedFirstError = true;
-                    System.out.println("MTM_SMS_WARN=chunk failed: " + unwrap(chunkErr));
-                }
-                for (int j = 0; j < chunk.size(); j++) {
-                    try {
-                        ArrayList<ContentProviderOperation> one = new ArrayList<>(1);
-                        one.add(chunk.get(j));
-                        ContentProviderResult[] sr = (ContentProviderResult[]) applyBatch.invoke(provider, attr, authority, one);
-                        applied++;
-                        if (okOut != null && i + j < okOut.length) okOut[i + j] = sr != null && sr.length > 0 && (sr[0] == null || sr[0].uri != null);
-                    } catch (Throwable singleErr) {
-                        if (!loggedFirstError) {
-                            loggedFirstError = true;
-                            System.out.println("MTM_SMS_WARN=op failed: " + unwrap(singleErr));
-                        }
+        // Map each op object identity to its global index for result tracking.
+        java.util.IdentityHashMap<ContentProviderOperation, Integer> indexMap = new java.util.IdentityHashMap<>();
+        for (int i = 0; i < ops.size(); i++) indexMap.put(ops.get(i), i);
+        boolean[] logged = new boolean[1];
+        return applyRange(provider, applyBatch, attr, authority, ops, okOut, uriOut, indexMap, logged);
+    }
+
+    private static int applyRange(Object provider, Method applyBatch, Object attr, String authority,
+                                  ArrayList<ContentProviderOperation> chunk, boolean[] okOut, Uri[] uriOut,
+                                  java.util.IdentityHashMap<ContentProviderOperation, Integer> indexMap, boolean[] logged) {
+        if (chunk.isEmpty()) return 0;
+        try {
+            ContentProviderResult[] r = (ContentProviderResult[]) applyBatch.invoke(provider, attr, authority, chunk);
+            int applied = 0;
+            if (r != null) {
+                for (int j = 0; j < r.length && j < chunk.size(); j++) {
+                    Uri u = (r[j] != null) ? r[j].uri : null;
+                    Integer idx = indexMap.get(chunk.get(j));
+                    if (u != null) applied++;
+                    if (idx != null) {
+                        if (okOut != null) okOut[idx] = u != null;
+                        if (uriOut != null) uriOut[idx] = u;
                     }
                 }
             }
+            return applied;
+        } catch (Throwable err) {
+            if (chunk.size() == 1) {
+                if (!logged[0]) {
+                    logged[0] = true;
+                    System.out.println("MTM_SMS_WARN=op failed: " + unwrap(err));
+                    err.printStackTrace(System.out);
+                }
+                return 0;
+            }
+            if (!logged[0]) {
+                logged[0] = true;
+                System.out.println("MTM_SMS_WARN=chunk split due to: " + unwrap(err));
+            }
+            int mid = chunk.size() / 2;
+            int left = applyRange(provider, applyBatch, attr, authority, new ArrayList<>(chunk.subList(0, mid)), okOut, uriOut, indexMap, logged);
+            int right = applyRange(provider, applyBatch, attr, authority, new ArrayList<>(chunk.subList(mid, chunk.size())), okOut, uriOut, indexMap, logged);
+            return left + right;
         }
-        return applied;
     }
 
     private static String unwrap(Throwable t) {

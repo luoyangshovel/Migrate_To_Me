@@ -83,6 +83,7 @@ public class MainModule extends XposedModule {
     private static final String EASYSHARE_PKG = "com.vivo.easyshare";
     private static final String HONOR_PKG = "com.hihonor.android.clone";
     private static final String MEIZU_PKG = "com.meizu.datamigration";
+    private static final String HUAWEI_PKG = "com.hicloud.android.clone";
     private static volatile boolean HONOR_SOFTAP_ACTIVE = false;
     private static final java.util.concurrent.ConcurrentHashMap<Integer, Object> HONOR_PMS_CALLBACKS = new java.util.concurrent.ConcurrentHashMap<>();
     private static final java.util.concurrent.atomic.AtomicInteger HONOR_PMS_SESSION_SEQ = new java.util.concurrent.atomic.AtomicInteger(5000);
@@ -286,6 +287,28 @@ public class MainModule extends XposedModule {
             return;
         }
 
+        if (HUAWEI_PKG.equals(pkg)) {
+            boolean procOk = mainProc || (pkg + ":remote").equals(processName);
+            if (!procOk) {
+                xlog(Log.INFO, "huawei: skip unrelated process " + processName, null);
+                return;
+            }
+            if (!INSTALLED.compareAndSet(false, true)) return;
+            sTargetLoader = loader;
+            if (!mainProc) {
+                installHuaweiRemoteContextAnchor(loader);
+            }
+            installHuaweiCompatHooks(loader);
+            if (mainProc) {
+                installHuaweiDualRoleHooks(loader);
+                installCommonScopeHooks(loader, processName);
+            } else {
+                // Privileges are granted once per uid from main process; ensure common root gate state matches.
+                sStrictSuUid0Gate = true;
+            }
+            return;
+        }
+
         if (MEIZU_PKG.equals(pkg)) {
             if (!mainProc) {
                 xlog(Log.INFO, "meizu: skip non-main process " + processName, null);
@@ -374,6 +397,7 @@ public class MainModule extends XposedModule {
             loaded.add(EASYSHARE_PKG);
             loaded.add(HONOR_PKG);
             loaded.add(MEIZU_PKG);
+            loaded.add(HUAWEI_PKG);
         }
         sStaticScopePackages = loaded;
         return loaded.contains(pkg);
@@ -10546,7 +10570,7 @@ public class MainModule extends XposedModule {
     private static AlertDialog buildRootBlockDialog(Context ctx, final Activity owner) {
         AlertDialog.Builder builder = new AlertDialog.Builder(ctx, android.R.style.Theme_DeviceDefault_Dialog_Alert);
         builder.setTitle(DIALOG_TEXT);
-        builder.setMessage("当前设备没有 root 权限，应用无法继续运行。");
+        builder.setMessage("请授予 Root 权限后重新启动本应用。");
         builder.setCancelable(false); // no BACK-key dismissal
         builder.setPositiveButton(OK_TEXT, new DialogInterface.OnClickListener() {
             @Override
@@ -12286,4 +12310,1907 @@ public class MainModule extends XposedModule {
         }
         return null;
     }
+
+    // =========================================================================
+    // Huawei Phone Clone (com.hicloud.android.clone 14.5.0.810) adaptation
+    // =========================================================================
+    private static final java.util.concurrent.ConcurrentHashMap<Integer, Object> HUAWEI_PMS_CALLBACKS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.atomic.AtomicInteger HUAWEI_PMS_SESSION_SEQ =
+            new java.util.concurrent.atomic.AtomicInteger(20000);
+    private static final java.util.concurrent.atomic.AtomicInteger HUAWEI_PMS_TASK_SEQ =
+            new java.util.concurrent.atomic.AtomicInteger(100000);
+    private static final java.util.Set<String> HUAWEI_PMS_RUNNING_KEYS =
+            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+    private static java.util.concurrent.ExecutorService huaweiPmsPool;
+    private static java.util.concurrent.ScheduledExecutorService huaweiPmsKeepaliveExec;
+    private static volatile java.util.Set<String> HUAWEI_SMS_COLUMNS;
+    private static java.lang.reflect.Field huaweiValuesField;
+    private static volatile boolean huaweiRootPrepareDone = false;
+
+    private void installHuaweiRemoteContextAnchor(ClassLoader loader) {
+        try {
+            hook(Application.class.getDeclaredMethod("onCreate"))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.remote.appContext")
+                    .intercept(chain -> {
+                        try {
+                            Object self = chain.getThisObject();
+                            if (self instanceof Application) {
+                                Context ctx = ((Application) self).getApplicationContext();
+                                if (ctx != null) appContext = ctx;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        return chain.proceed();
+                    });
+        } catch (Throwable t) {
+            xlog(Log.WARN, "[huawei] remote context anchor failed", t);
+        }
+    }
+
+    private static Context huaweiContext() {
+        Context ctx = appContext;
+        if (ctx != null) return ctx;
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object app = at.getMethod("currentApplication").invoke(null);
+            if (app instanceof Application) {
+                ctx = ((Application) app).getApplicationContext();
+                if (ctx != null) appContext = ctx;
+                return ctx;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static Field huaweiFindField(Class<?> cls, String fieldName) {
+        Class<?> c = cls;
+        while (c != null && c != Object.class) {
+            try {
+                Field f = c.getDeclaredField(fieldName);
+                f.setAccessible(true);
+                return f;
+            } catch (NoSuchFieldException ignored) {
+                c = c.getSuperclass();
+            }
+        }
+        return null;
+    }
+
+    private static void huaweiSetIntField(Object obj, String fieldName, int value) {
+        if (obj == null) return;
+        try {
+            Field f = huaweiFindField(obj.getClass(), fieldName);
+            if (f != null) {
+                f.setInt(obj, value);
+            } else {
+                logStatic(Log.WARN, "[huawei] setIntField field not found on " + obj.getClass().getName() + ": " + fieldName, null);
+            }
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[huawei] setIntField failed " + fieldName + ": " + t, null);
+        }
+    }
+
+    private static void huaweiSetBoolField(Object obj, String fieldName, boolean value) {
+        if (obj == null) return;
+        try {
+            Field f = huaweiFindField(obj.getClass(), fieldName);
+            if (f != null) {
+                f.setBoolean(obj, value);
+            } else {
+                logStatic(Log.WARN, "[huawei] setBoolField field not found on " + obj.getClass().getName() + ": " + fieldName, null);
+            }
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[huawei] setBoolField failed " + fieldName + ": " + t, null);
+        }
+    }
+
+    /** Loads and merges assets/huawei_pms_stub.dex (IBackupSessionCallback + PackageManagerEx) into target loader. */
+    private void installHuaweiPmsStubDex(ClassLoader loader) {
+        try {
+            try {
+                Class.forName("com.huawei.android.app.PackageManagerEx", false, loader);
+                Class.forName("android.os.IBackupSessionCallback", false, loader);
+                xlog(Log.INFO, "[huawei-pms] ROM already provides PackageManagerEx and IBackupSessionCallback", null);
+                return;
+            } catch (Throwable ignored) {
+            }
+            try {
+                Class<?> vmrt = Class.forName("dalvik.system.VMRuntime");
+                Object rt = vmrt.getMethod("getRuntime").invoke(null);
+                vmrt.getMethod("setHiddenApiExemptions", String[].class).invoke(rt, (Object) new String[]{"L"});
+            } catch (Throwable ignored) {
+            }
+
+            android.content.pm.ApplicationInfo moduleAi = getModuleApplicationInfo();
+            if (moduleAi == null || moduleAi.sourceDir == null) {
+                xlog(Log.ERROR, "[huawei-pms] module sourceDir unavailable", null);
+                return;
+            }
+            byte[] dexBytes;
+            try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(moduleAi.sourceDir)) {
+                java.util.zip.ZipEntry ze = zf.getEntry("assets/huawei_pms_stub.dex");
+                if (ze == null) {
+                    xlog(Log.ERROR, "[huawei-pms] assets/huawei_pms_stub.dex missing in module APK", null);
+                    return;
+                }
+                try (InputStream is = zf.getInputStream(ze)) {
+                    java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = is.read(buf)) != -1) bos.write(buf, 0, n);
+                    dexBytes = bos.toByteArray();
+                }
+            }
+
+            dalvik.system.InMemoryDexClassLoader stubLoader = new dalvik.system.InMemoryDexClassLoader(
+                    java.nio.ByteBuffer.wrap(dexBytes), loader);
+            Field pathListF = Class.forName("dalvik.system.BaseDexClassLoader").getDeclaredField("pathList");
+            pathListF.setAccessible(true);
+            Object targetPl = pathListF.get(loader);
+            Object stubPl = pathListF.get(stubLoader);
+            Field elF = Class.forName("dalvik.system.DexPathList").getDeclaredField("dexElements");
+            elF.setAccessible(true);
+            Object[] orig = (Object[]) elF.get(targetPl);
+            Object[] add = (Object[]) elF.get(stubPl);
+            Object[] merged = (Object[]) java.lang.reflect.Array.newInstance(
+                    orig.getClass().getComponentType(), orig.length + add.length);
+            System.arraycopy(orig, 0, merged, 0, orig.length);
+            System.arraycopy(add, 0, merged, orig.length, add.length);
+            elF.set(targetPl, merged);
+            HONOR_PMS_STUB_LOADER = stubLoader;
+
+            // Force hidden API exemptions again after classloader mutation.
+            try {
+                Class<?> vmrt = Class.forName("dalvik.system.VMRuntime");
+                Object rt = vmrt.getMethod("getRuntime").invoke(null);
+                vmrt.getMethod("setHiddenApiExemptions", String[].class).invoke(rt, (Object) new String[]{"L"});
+            } catch (Throwable ignored) {
+            }
+
+            Class<?> cbCls = Class.forName("android.os.IBackupSessionCallback", true, loader);
+            Class<?> pmEx = Class.forName("com.huawei.android.app.PackageManagerEx", true, loader);
+            xlog(Log.INFO, "[huawei-pms] injected stub dex OK: cb=" + cbCls.getName()
+                    + " pmEx=" + pmEx.getName() + " dexLen=" + dexBytes.length, null);
+        } catch (Throwable t) {
+            xlog(Log.ERROR, "[huawei-pms] failed to inject huawei_pms_stub.dex", t);
+        }
+    }
+
+    private void installHuaweiPmsHooks(ClassLoader loader) {
+        try {
+            Class<?> pmEx = Class.forName("com.huawei.android.app.PackageManagerEx", true, loader);
+            Class<?> cbIface = Class.forName("android.os.IBackupSessionCallback", false, loader);
+
+            int hooked = 0;
+            for (Method m : pmEx.getDeclaredMethods()) {
+                if (!Modifier.isStatic(m.getModifiers())) continue;
+                String name = m.getName();
+                String id = "mtm:huawei.pmex." + name + "." + hooked;
+                if ("startBackupSession".equals(name) && m.getParameterTypes().length == 1) {
+                    hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .setId(id).intercept(chain -> {
+                                int sid = HUAWEI_PMS_SESSION_SEQ.getAndIncrement();
+                                Object cb = chain.getArg(0);
+                                if (cb != null) HUAWEI_PMS_CALLBACKS.put(sid, cb);
+                                return sid;
+                            });
+                    hooked++;
+                } else if ("executeBackupTask".equals(name) && m.getParameterTypes().length == 2) {
+                    hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .setId(id).intercept(chain -> {
+                                int sid = ((Number) chain.getArg(0)).intValue();
+                                String cmd = (String) chain.getArg(1);
+                                return huaweiExecutePmsTask(sid, cmd);
+                            });
+                    hooked++;
+                } else if ("finishBackupSession".equals(name) && m.getParameterTypes().length == 1) {
+                    hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .setId(id).intercept(chain -> 0);
+                    hooked++;
+                } else if ("hasHwSystemFeature".equals(name) && m.getParameterTypes().length == 1) {
+                    hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .setId(id).intercept(chain -> Boolean.FALSE);
+                    hooked++;
+                } else if ("getHwSystemAvailableFeatures".equals(name) && m.getParameterTypes().length == 0) {
+                    hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .setId(id).intercept(chain -> new android.content.pm.FeatureInfo[0]);
+                    hooked++;
+                }
+            }
+            xlog(Log.INFO, "[huawei-pms] PackageManagerEx hooks installed: " + hooked + " methods", null);
+        } catch (Throwable t) {
+            xlog(Log.ERROR, "[huawei-pms] installHuaweiPmsHooks failed", t);
+        }
+    }
+
+    private static synchronized java.util.concurrent.ExecutorService huaweiPmsPool() {
+        if (huaweiPmsPool == null) {
+            huaweiPmsPool = Executors.newCachedThreadPool(r -> {
+                Thread t = new Thread(r, "mtm-hw-pms-worker");
+                t.setDaemon(true);
+                return t;
+            });
+        }
+        return huaweiPmsPool;
+    }
+
+    private static synchronized void ensureHuaweiPmsKeepalive() {
+        if (huaweiPmsKeepaliveExec != null) return;
+        huaweiPmsKeepaliveExec = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "mtm-hw-pms-keepalive");
+            t.setDaemon(true);
+            return t;
+        });
+        huaweiPmsKeepaliveExec.scheduleAtFixedRate(() -> {
+            try {
+                for (String key : HUAWEI_PMS_RUNNING_KEYS) {
+                    String[] parts = key.split(":");
+                    if (parts.length != 2) continue;
+                    int sid = Integer.parseInt(parts[0]);
+                    int tid = Integer.parseInt(parts[1]);
+                    Object cb = HUAWEI_PMS_CALLBACKS.get(sid);
+                    if (cb != null) honorNotifyPmsCallback(cb, sid, tid, 1, "");
+                }
+            } catch (Throwable ignored) {
+            }
+        }, 15, 15, TimeUnit.SECONDS);
+    }
+
+    private static int huaweiExecutePmsTask(int sid, String cmd) {
+        String trimmed = cmd == null ? "" : cmd.trim();
+        if ("getVersionCode".equals(trimmed)) {
+            // Version 1: isSupportPmsSplitTar=false, shortcut/splitcomb=false, decompressByPath=true.
+            return 1;
+        }
+        if (trimmed.startsWith("dexusage getVersion")) {
+            return 0;
+        }
+        if (trimmed.startsWith("dexusage isCompatible")) {
+            return 0;
+        }
+        int tid = HUAWEI_PMS_TASK_SEQ.getAndIncrement();
+        if (trimmed.isEmpty() || "keepalive".equals(trimmed) || trimmed.startsWith("setweight ")
+                || trimmed.startsWith("set_filter ") || trimmed.startsWith("clear")) {
+            return tid;
+        }
+        ensureHuaweiPmsKeepalive();
+        huaweiPmsPool().execute(() -> {
+            String key = sid + ":" + tid;
+            HUAWEI_PMS_RUNNING_KEYS.add(key);
+            Object cb = HUAWEI_PMS_CALLBACKS.get(sid);
+            boolean ok = false;
+            try {
+                if (cb != null) honorNotifyPmsCallback(cb, sid, tid, 1, "");
+                long start = System.currentTimeMillis();
+                ok = huaweiExecPmsCommand(trimmed);
+                logStatic(ok ? Log.INFO : Log.WARN, "[huawei-pms] task finished ok=" + ok + " cost="
+                        + (System.currentTimeMillis() - start) + "ms cmd=" + trimmed, null);
+            } catch (Throwable t) {
+                logStatic(Log.ERROR, "[huawei-pms] task exception cmd=" + trimmed, t);
+                ok = false;
+            } finally {
+                HUAWEI_PMS_RUNNING_KEYS.remove(key);
+            }
+            Object cbEnd = HUAWEI_PMS_CALLBACKS.get(sid);
+            if (cbEnd != null) honorNotifyPmsCallback(cbEnd, sid, tid, ok ? 0 : -1, "");
+        });
+        return tid;
+    }
+
+    private static String huaweiRootExternalPath(String p) {
+        if (p == null) return "";
+        String r = honorStripSlash(p);
+        if (r.startsWith("/storage/emulated/")) return "/data/media/" + r.substring("/storage/emulated/".length());
+        if (r.equals("/storage/emulated")) return "/data/media";
+        return r;
+    }
+
+    /** Root fixup for untarred/copied data depending on destination path (internal data vs Android/data vs Android/obb). */
+    private static String huaweiFixupRestoredDirShell(String varExpr) {
+        String v = varExpr.toUpperCase(java.util.Locale.ROOT);
+        return "P=" + varExpr + "; B=$(basename \"$P\"); UR=0; "
+                + "case \"$P\" in /data/user/*/*) UR=$(echo \"$P\" | cut -d/ -f4);; /data/media/*/*) UR=$(echo \"$P\" | cut -d/ -f4);; esac; "
+                + "case \"$P\" in */Android/data/*) "
+                + "U=$(stat -c %u \"/data/user/$UR/$B\" 2>/dev/null || stat -c %u \"/data/user/0/$B\" 2>/dev/null); "
+                + "APPID=$(( (U % 100000) - 10000 )); EG=$(( UR * 100000 + 30000 + APPID )); "
+                + "chown -R 1023:$EG \"$P\" 2>/dev/null; chmod 2770 \"$P\" 2>/dev/null; "
+                + "find \"$P\" -type d -exec chmod 2770 {} + 2>/dev/null; find \"$P\" -type f -exec chmod 0660 {} + 2>/dev/null; "
+                + "restorecon -RF \"$P\" 2>/dev/null;; "
+                + "*/Android/obb/*) "
+                + "chown -R 1023:1023 \"$P\" 2>/dev/null; chmod -R u+rwX,go+rX \"$P\" 2>/dev/null; restorecon -RF \"$P\" 2>/dev/null;; "
+                + "*) REF=\"/data/user/$UR/$B\"; [ -d \"$REF\" ] || REF=\"/data/user/0/$B\"; "
+                + "U=$(stat -c %u \"$REF\" 2>/dev/null); G=$(stat -c %g \"$REF\" 2>/dev/null); CTX=$(ls -dZ \"$REF\" 2>/dev/null | awk '{print $1}'); "
+                + "if [ -n \"$U\" ]; then chown -R \"$U:$G\" \"$P\" 2>/dev/null; fi; "
+                + "if [ -n \"$CTX\" ]; then chcon -R \"$CTX\" \"$P\" 2>/dev/null; else restorecon -RF \"$P\" 2>/dev/null; fi;; esac; ";
+    }
+
+    /** Executes PackageManagerEx PMS command strings via root (stream tar into/out of target dirs). */
+    private static boolean huaweiExecPmsCommand(String cmd) {
+        if (cmd == null) return false;
+        String trimmed = cmd.trim();
+        if ("keepalive".equals(trimmed) || trimmed.startsWith("setweight ") || trimmed.startsWith("clear")
+                || trimmed.startsWith("set_filter ") || trimmed.startsWith("dexusage")) {
+            return true;
+        }
+        java.util.List<String> tk = honorSplitCmd(trimmed);
+        if (tk.size() < 2) {
+            logStatic(Log.WARN, "[huawei-pms] unparsable cmd: " + cmd, null);
+            return false;
+        }
+        String op = tk.get(0), sub = tk.get(1);
+        if ("backup".equals(op)) {
+            if (tk.size() < 4) return false;
+            String rawSrc = honorStripSlash(tk.get(2));
+            String dst = honorStripSlash(tk.get(3));
+            String src = honorStripSlash(huaweiRootExternalPath(rawSrc));
+            if (src.isEmpty() || dst.isEmpty()) return false;
+            if ("tar".equals(sub)) {
+                String srcBase = new File(rawSrc).getName();
+                String outTar = dst.endsWith(".tar") ? dst : (dst + "/" + srcBase + ".tar");
+                String dstDir = new File(outTar).getParent();
+                if (dstDir == null) dstDir = dst;
+                StringBuilder sc = new StringBuilder();
+                sc.append("OUT=").append(shQuote(outTar)).append("; DST=").append(shQuote(dstDir))
+                        .append("; SRC=").append(shQuote(src)).append("; ");
+                sc.append("CU=$(stat -c %u /data/data/com.hicloud.android.clone 2>/dev/null || echo 10000); ");
+                sc.append("FCTX=$(ls -dZ /data/data/com.hicloud.android.clone/files 2>/dev/null | awk '{print $1}'); ");
+                sc.append("mkdir -p \"$DST\"; ");
+                sc.append("if [ -d \"$SRC\" ]; then tar -cf \"$OUT.tmp\" -C \"$SRC\" . 2>/dev/null; ");
+                sc.append("else mkdir -p /data/local/tmp/mtm_hw_empty && tar -cf \"$OUT.tmp\" -C /data/local/tmp/mtm_hw_empty . 2>/dev/null; fi; ");
+                sc.append("mv -f \"$OUT.tmp\" \"$OUT\"; RC=$?; ");
+                sc.append("chown -R \"$CU:$CU\" \"$DST\" 2>/dev/null; chmod u+rwx \"$DST\" 2>/dev/null; chmod 0644 \"$OUT\" 2>/dev/null; ");
+                sc.append("if [ -n \"$FCTX\" ]; then chcon -R \"$FCTX\" \"$DST\" 2>/dev/null; else restorecon -RF \"$DST\" 2>/dev/null; fi; ");
+                sc.append("if [ -s \"$OUT\" ]; then echo MTM_PMS_OK; else echo MTM_PMS_FAIL; fi");
+                SuResult sr = suExec(sc.toString(), 1200000L);
+                boolean ok = sr.out != null && sr.out.contains("MTM_PMS_OK");
+                logStatic(ok ? Log.INFO : Log.WARN, "[huawei-pms] backup tar ok=" + ok + " outTar=" + outTar, null);
+                return ok;
+            }
+            if ("dir".equals(sub)) {
+                String base = new File(src).getName();
+                String target = dst.endsWith(base) ? dst : (dst + "/" + base);
+                StringBuilder sc = new StringBuilder();
+                sc.append("SRC=").append(shQuote(src)).append("; DST=").append(shQuote(dst))
+                        .append("; TGT=").append(shQuote(target)).append("; ");
+                sc.append("CU=$(stat -c %u /data/data/com.hicloud.android.clone 2>/dev/null || echo 10000); ");
+                sc.append("FCTX=$(ls -dZ /data/data/com.hicloud.android.clone/files 2>/dev/null | awk '{print $1}'); ");
+                sc.append("mkdir -p \"$DST\" && mkdir -p \"$TGT\" && cp -a \"$SRC\"/. \"$TGT\" 2>/dev/null; ");
+                sc.append("chown -R \"$CU:$CU\" \"$DST\" 2>/dev/null; ");
+                sc.append("if [ -n \"$FCTX\" ]; then chcon -R \"$FCTX\" \"$DST\" 2>/dev/null; else restorecon -RF \"$DST\" 2>/dev/null; fi; ");
+                sc.append("echo MTM_PMS_OK");
+                SuResult sr = suExec(sc.toString(), 600000L);
+                return sr.out != null && sr.out.contains("MTM_PMS_OK");
+            }
+            return true;
+        }
+        if ("restore".equals(op)) {
+            if (tk.size() < 4) return false;
+            String src = honorStripSlash(huaweiRootExternalPath(tk.get(2)));
+            String dst = honorStripSlash(huaweiRootExternalPath(tk.get(3)));
+            if ("tar".equals(sub)) {
+                StringBuilder sc = new StringBuilder();
+                sc.append("TAR=").append(shQuote(src)).append("; DST=").append(shQuote(dst)).append("; ");
+                sc.append("if [ -d \"$TAR\" ]; then for f in \"$TAR\"/*.tar; do [ -f \"$f\" ] && { TAR=\"$f\"; break; }; done; fi; ");
+                sc.append("if [ ! -f \"$TAR\" ]; then echo MTM_PMS_FAIL; else ");
+                sc.append("mkdir -p \"$DST\" && tar -xf \"$TAR\" -C \"$DST\" 2>/dev/null && { ");
+                sc.append(huaweiFixupRestoredDirShell("\"$DST\""));
+                sc.append("echo MTM_PMS_OK; } || echo MTM_PMS_FAIL; fi");
+                SuResult sr = suExec(sc.toString(), 1200000L);
+                boolean ok = sr.out != null && sr.out.contains("MTM_PMS_OK");
+                logStatic(ok ? Log.INFO : Log.WARN, "[huawei-pms] restore tar ok=" + ok + " tar=" + src + " dst=" + dst, null);
+                return ok;
+            }
+            if ("dir".equals(sub)) {
+                StringBuilder sc = new StringBuilder();
+                sc.append("SRC=").append(shQuote(src)).append("; DST=").append(shQuote(dst)).append("; ");
+                sc.append("mkdir -p \"$DST\" && cp -a \"$SRC\"/. \"$DST\" 2>/dev/null && { ");
+                sc.append(huaweiFixupRestoredDirShell("\"$DST\""));
+                sc.append("echo MTM_PMS_OK; } || echo MTM_PMS_FAIL");
+                SuResult sr = suExec(sc.toString(), 600000L);
+                return sr.out != null && sr.out.contains("MTM_PMS_OK");
+            }
+            if ("file".equals(sub)) {
+                String script = "SRC=" + shQuote(src) + "; DST=" + shQuote(dst) + "; "
+                        + "if [ -d \"$DST\" ]; then cp -f \"$SRC\" \"$DST\"/; else mkdir -p \"$(dirname \"$DST\")\" && cp -f \"$SRC\" \"$DST\"; fi; "
+                        + "RC=$?; [ $RC -eq 0 ] && echo MTM_PMS_OK || echo MTM_PMS_FAIL";
+                SuResult sr = suExec(script, 300000L);
+                return sr.out != null && sr.out.contains("MTM_PMS_OK");
+            }
+            return true;
+        }
+        logStatic(Log.INFO, "[huawei-pms] unhandled cmd treated as ok: " + cmd, null);
+        return true;
+    }
+
+    /** Streams APK(s) via root PackageInstaller from their original file paths (no APK copying). */
+    private static boolean huaweiRootInstallApks(java.util.List<String> paths) {
+        if (paths == null || paths.isEmpty()) return false;
+        StringBuilder script = new StringBuilder("RC=1; ");
+        if (paths.size() == 1) {
+            String p = paths.get(0);
+            script.append("if [ ! -f ").append(shQuote(p)).append(" ]; then echo MISSING_SRC=").append(shQuote(p))
+                    .append("; else OUT=$(pm install -r -d --user 0 ").append(shQuote(p)).append(" 2>&1); echo \"$OUT\"; ")
+                    .append("echo \"$OUT\" | grep -q Success && RC=0; fi; ");
+        } else {
+            StringBuilder files = new StringBuilder();
+            long total = 0;
+            for (String p : paths) {
+                total += new File(p).length();
+                if (files.length() > 0) files.append(' ');
+                files.append(shQuote(p));
+            }
+            script.append("OSID=$(pm install-create -r -d --user 0 -S ").append(total)
+                    .append(" 2>&1 | sed -n 's/.*\\[\\([0-9]*\\)\\].*/\\1/p'); ")
+                    .append("echo \"OSID=$OSID\"; if [ -n \"$OSID\" ]; then ")
+                    .append("for F in ").append(files).append("; do BN=$(basename \"$F\"); ")
+                    .append("SZ=$(stat -c %s \"$F\"); pm install-write -S \"$SZ\" \"$OSID\" \"$BN\" \"$F\" || echo WRITEFAIL_$BN; done; ")
+                    .append("OUT=$(pm install-commit \"$OSID\" 2>&1); echo \"$OUT\"; echo \"$OUT\" | grep -q Success && RC=0; fi; ");
+        }
+        script.append("[ $RC -eq 0 ]");
+        SuResult sr = suExecOneShot(script.toString(), 300000L);
+        boolean ok = sr.code == 0 && sr.out != null && sr.out.contains("Success");
+        logStatic(ok ? Log.INFO : Log.WARN, "[huawei-apk] root pm install files=" + paths.size()
+                + " code=" + sr.code + " ok=" + ok + " out="
+                + (sr.out == null ? "" : sr.out.substring(Math.max(0, sr.out.length() - 300))), null);
+        return ok;
+    }
+
+    private void installHuaweiAppPolicyHooks(ClassLoader loader) {
+        // 1. Grey-list (trust-list membership check b0 -> !isGreyApp) and block-list i() / j().
+        try {
+            Class<?> aCls = Class.forName("com.huawei.android.backup.service.utils.a", false, loader);
+            int n = 0;
+            for (Method m : aCls.getDeclaredMethods()) {
+                String name = m.getName();
+                if (!Modifier.isStatic(m.getModifiers())) continue;
+                if ("b0".equals(name) && m.getParameterTypes().length == 1 && m.getReturnType() == boolean.class) {
+                    hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .setId("mtm:huawei.utils.a.b0.grey").intercept(chain -> {
+                                if (shouldRestrictAppDataForUnhookedPeer()) {
+                                    return chain.proceed();
+                                }
+                                return Boolean.FALSE;
+                            });
+                    n++;
+                } else if ("p0".equals(name) && m.getParameterTypes().length == 2) {
+                    // External Android/data sandbox eligibility (originally trust-list map P.containsKey).
+                    hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .setId("mtm:huawei.utils.a.p0.ext").intercept(chain -> chain.getArg(1) != null);
+                    n++;
+                } else if (("i".equals(name) || "j".equals(name)) && m.getParameterTypes().length == 0
+                        && java.util.Set.class.isAssignableFrom(m.getReturnType())) {
+                    // Keep block set open for ordinary apps, but still exclude Phone Clone itself /
+                    // clone filebackup companions (control_strategy.xml block-list entries), which on
+                    // Huawei are also preinstalled system apps and never appear in the transfer list.
+                    hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .setId("mtm:huawei.utils.a.set." + name).intercept(chain -> {
+                                java.util.HashSet<String> keepBlocked = new java.util.HashSet<>();
+                                keepBlocked.add("com.hicloud.android.clone");
+                                keepBlocked.add("com.hihonor.android.clone");
+                                keepBlocked.add("com.hicloud.android.clone.filebackup");
+                                keepBlocked.add("com.huawei.phoneClone");
+                                keepBlocked.add("com.huawei.phoneClone.filebackup");
+                                return keepBlocked;
+                            });
+                    n++;
+                } else if ("g".equals(name) && m.getParameterTypes().length == 3
+                        && m.getParameterTypes()[0] == Context.class && m.getParameterTypes()[1] == String.class) {
+                    // External sandbox paths: fall back to default Android/data + Android/obb for untrusted-list apps.
+                    hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .setId("mtm:huawei.utils.a.g.extpaths").intercept(chain -> {
+                                Object res = chain.proceed();
+                                if (res instanceof java.util.Set && !((java.util.Set<?>) res).isEmpty()) return res;
+                                Context ctx = (Context) chain.getArg(0);
+                                String pkg = (String) chain.getArg(1);
+                                java.util.HashSet<String> out = new java.util.HashSet<>();
+                                try {
+                                    Method um = Class.forName("l3.x", false, loader).getMethod("u", Context.class, int.class);
+                                    String base = String.valueOf(um.invoke(null, ctx, 2));
+                                    if (base != null && !"null".equals(base) && !base.isEmpty()) {
+                                        out.add(base + "/Android/data/" + pkg);
+                                        out.add(base + "/Android/obb/" + pkg);
+                                    }
+                                } catch (Throwable t) {
+                                    out.add("/storage/emulated/0/Android/data/" + pkg);
+                                    out.add("/storage/emulated/0/Android/obb/" + pkg);
+                                }
+                                return out;
+                            });
+                    n++;
+                }
+            }
+            xlog(Log.INFO, "[huawei] app policy (grey/block/external) hooks installed: " + n, null);
+        } catch (Throwable t) {
+            xlog(Log.WARN, "[huawei] app policy hooks failed", t);
+        }
+
+        // 2. Allow external Android/data capability on non-Huawei ROMs (l3.c0.e -> a.f0 && sdk>24).
+        try {
+            Class<?> c0Cls = Class.forName("l3.c0", false, loader);
+            hook(c0Cls.getDeclaredMethod("e", Context.class))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.c0.e.externalCap")
+                    .intercept(chain -> Build.VERSION.SDK_INT > 24);
+            xlog(Log.INFO, "[huawei] c0.e external data capability enabled", null);
+        } catch (Throwable t) {
+            xlog(Log.WARN, "[huawei] c0.e hook failed", t);
+        }
+
+        // 3. App internal data size (logic.p.h bypasses a.f0 gate and uses StorageStatsManager via x.b).
+        try {
+            final Class<?> pCls = Class.forName("com.huawei.android.backup.service.logic.p", false, loader);
+            final Class<?> xCls = Class.forName("com.huawei.android.backup.service.logic.x", false, loader);
+            for (Method m : pCls.getDeclaredMethods()) {
+                if ("h".equals(m.getName()) && m.getParameterTypes().length == 3 && m.getReturnType() == long.class) {
+                    hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .setId("mtm:huawei.size.p.h")
+                            .intercept(chain -> {
+                                Context ctx = (Context) chain.getArg(0);
+                                String pkg = (String) chain.getArg(1);
+                                int userId = ((Number) chain.getArg(2)).intValue();
+                                try {
+                                    Object pThis = chain.getThisObject();
+                                    Object xObj = null;
+                                    for (Field f : pCls.getDeclaredFields()) {
+                                        if (f.getType() == xCls) {
+                                            f.setAccessible(true);
+                                            xObj = f.get(pThis);
+                                            if (xObj == null) {
+                                                xObj = xCls.getConstructor(Context.class).newInstance(ctx);
+                                                f.set(pThis, xObj);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    if (xObj == null) xObj = xCls.getConstructor(Context.class).newInstance(ctx);
+                                    Method bm = xCls.getDeclaredMethod("b", String.class, int.class);
+                                    bm.setAccessible(true);
+                                    Object r = bm.invoke(xObj, pkg, userId);
+                                    return r instanceof Long ? ((Long) r).longValue() : 0L;
+                                } catch (Throwable t) {
+                                    logStatic(Log.WARN, "[huawei-size] query failed pkg=" + pkg + ": " + t, null);
+                                    return 0L;
+                                }
+                            });
+                }
+            }
+            xlog(Log.INFO, "[huawei] app data size hook (p.h) installed", null);
+        } catch (Throwable t) {
+            xlog(Log.WARN, "[huawei] app data size hook failed", t);
+        }
+    }
+
+    private void installHuaweiInstallAndSystemHooks(ClassLoader loader) {
+        try {
+            Class<?> dCls = Class.forName("k4.d", false, loader);
+            int count = 0;
+            for (Method m : dCls.getDeclaredMethods()) {
+                String name = m.getName();
+                Class<?>[] pt = m.getParameterTypes();
+                if ("z".equals(name) && pt.length == 5) {
+                    hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .setId("mtm:huawei.install.z").intercept(chain -> {
+                                Object uriObj = chain.getArg(4);
+                                ArrayList<String> paths = new ArrayList<>();
+                                if (uriObj instanceof Uri) {
+                                    String p = ((Uri) uriObj).getPath();
+                                    if (p != null) paths.add(p);
+                                }
+                                boolean ok = huaweiRootInstallApks(paths);
+                                Object self = chain.getThisObject();
+                                huaweiSetIntField(self, "g", ok ? 1 : -44);
+                                huaweiSetBoolField(self, "i", true);
+                                return null;
+                            });
+                    count++;
+                } else if ("B".equals(name) && pt.length == 2) {
+                    hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .setId("mtm:huawei.install.B").intercept(chain -> {
+                                Object listObj = chain.getArg(1);
+                                ArrayList<String> paths = new ArrayList<>();
+                                if (listObj instanceof List) {
+                                    for (Object o : (List<?>) listObj) {
+                                        if (o instanceof String && ((String) o).endsWith(".apk")) paths.add((String) o);
+                                    }
+                                }
+                                boolean ok = huaweiRootInstallApks(paths);
+                                Object self = chain.getThisObject();
+                                huaweiSetIntField(self, "g", ok ? 1 : -44);
+                                huaweiSetBoolField(self, "i", true);
+                                return null;
+                            });
+                    count++;
+                } else if ("p0".equals(name) && pt.length == 4) {
+                    hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .setId("mtm:huawei.uninstall.p0").intercept(chain -> {
+                                PackageInfo pi = (PackageInfo) chain.getArg(2);
+                                String pkg = pi != null ? pi.packageName : null;
+                                boolean ok = false;
+                                if (pkg != null) {
+                                    SuResult sr = suExec("am force-stop " + shQuote(pkg) + "; pm uninstall --user 0 "
+                                            + shQuote(pkg) + " 2>&1", 120000L);
+                                    SuResult chk = suExec("pm path " + shQuote(pkg) + " 2>&1", 30000L);
+                                    ok = (chk.out == null || !chk.out.contains("package:")) || (sr.out != null && sr.out.contains("Success"));
+                                    logStatic(Log.INFO, "[huawei-uninstall] root pm uninstall pkg=" + pkg + " ok=" + ok, null);
+                                }
+                                Object self = chain.getThisObject();
+                                huaweiSetIntField(self, "h", ok ? 1 : 0);
+                                huaweiSetBoolField(self, "i", true);
+                                return null;
+                            });
+                    count++;
+                } else if ("E".equals(name) && pt.length == 3) {
+                    hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .setId("mtm:huawei.forceStop.E").intercept(chain -> {
+                                String pkg = (String) chain.getArg(1);
+                                int userId = ((Number) chain.getArg(2)).intValue();
+                                if (pkg != null) {
+                                    suExec("am force-stop --user " + userId + " " + shQuote(pkg), 20000L);
+                                }
+                                return null;
+                            });
+                    count++;
+                } else if ("y".equals(name) && pt.length == 3 && pt[0] == Context.class && pt[1] == String.class) {
+                    // deleteApplicationCacheFilesAsUser requires DELETE_CACHE_FILES signature permission.
+                    hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .setId("mtm:huawei.delCache.y").intercept(chain -> null);
+                    count++;
+                } else if ("W".equals(name) && pt.length == 1 && pt[0] == String.class) {
+                    // ApplicationInfoEx.getPrimaryCpuAbi is absent on non-Huawei ROMs.
+                    hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .setId("mtm:huawei.is32bit.W").intercept(chain -> Boolean.FALSE);
+                    count++;
+                }
+            }
+            xlog(Log.INFO, "[huawei] k4.d install/uninstall/forceStop/cache hooks installed: " + count, null);
+        } catch (Throwable t) {
+            xlog(Log.WARN, "[huawei] k4.d hooks failed", t);
+        }
+
+        // Clear app data before restore via root pm clear (PackageManager.clearApplicationUserData is system-only).
+        try {
+            Class<?> fCls = Class.forName("k4.f", false, loader);
+            for (Method m : fCls.getDeclaredMethods()) {
+                if ("K0".equals(m.getName()) && m.getParameterTypes().length == 3) {
+                    hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .setId("mtm:huawei.clearData.K0").intercept(chain -> {
+                                String pkg = (String) chain.getArg(1);
+                                int userId = ((Number) chain.getArg(2)).intValue();
+                                if (pkg == null) return Boolean.FALSE;
+                                SuResult sr = suExec("am force-stop --user " + userId + " " + shQuote(pkg)
+                                        + "; pm clear --user " + userId + " " + shQuote(pkg) + " 2>&1", 120000L);
+                                boolean ok = sr.out != null && sr.out.contains("Success");
+                                logStatic(ok ? Log.INFO : Log.WARN, "[huawei-clear] root pm clear pkg=" + pkg
+                                        + " user=" + userId + " ok=" + ok, null);
+                                return ok;
+                            });
+                }
+            }
+            xlog(Log.INFO, "[huawei] root clear data hook (k4.f.K0) installed", null);
+        } catch (Throwable t) {
+            xlog(Log.WARN, "[huawei] K0 hook failed", t);
+        }
+    }
+
+    private static android.content.ContentValues huaweiFilterSmsValues(android.content.ContentValues src, Context ctx) {
+        android.content.ContentValues out = new android.content.ContentValues();
+        if (src == null) return out;
+        java.util.Set<String> cols = huaweiSmsColumns(ctx);
+        for (String k : src.keySet()) {
+            if (cols != null && !cols.contains(k)) continue;
+            Object val = src.get(k);
+            if (val == null) out.putNull(k);
+            else if (val instanceof String) out.put(k, (String) val);
+            else if (val instanceof Integer) out.put(k, (Integer) val);
+            else if (val instanceof Long) out.put(k, (Long) val);
+            else if (val instanceof Boolean) out.put(k, (Boolean) val);
+            else if (val instanceof Float) out.put(k, (Float) val);
+            else if (val instanceof Double) out.put(k, (Double) val);
+            else if (val instanceof byte[]) out.put(k, (byte[]) val);
+            else if (val instanceof Short) out.put(k, ((Short) val).intValue());
+            else if (val instanceof Byte) out.put(k, ((Byte) val).intValue());
+            else out.put(k, val.toString());
+        }
+        return out;
+    }
+
+    private static java.util.Set<String> huaweiSmsColumns(Context ctx) {
+        java.util.Set<String> cached = HUAWEI_SMS_COLUMNS;
+        if (cached != null && !cached.isEmpty()) return cached;
+        if (ctx == null) return null;
+        android.database.Cursor c = null;
+        try {
+            c = ctx.getContentResolver().query(Uri.parse("content://sms"), null, "1=0", null, null);
+            if (c != null) {
+                String[] names = c.getColumnNames();
+                java.util.Set<String> s = new java.util.HashSet<>(java.util.Arrays.asList(names));
+                HUAWEI_SMS_COLUMNS = s;
+                return s;
+            }
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[huawei-sms] column query failed: " + t, null);
+        } finally {
+            if (c != null) try { c.close(); } catch (Throwable ignored) { }
+        }
+        return null;
+    }
+
+    private static android.content.ContentValues huaweiExtractOpValues(Object op) {
+        try {
+            if (huaweiValuesField == null) {
+                for (Field f : op.getClass().getDeclaredFields()) {
+                    if (android.content.ContentValues.class.isAssignableFrom(f.getType())) {
+                        f.setAccessible(true);
+                        huaweiValuesField = f;
+                        break;
+                    }
+                }
+            }
+            if (huaweiValuesField != null) {
+                Object v = huaweiValuesField.get(op);
+                if (v instanceof android.content.ContentValues) return (android.content.ContentValues) v;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /** Runs RootSmsWriter (app_process as uid 0) and returns per-op inserted URIs (null where failed). */
+    private static String[] huaweiRootApplyOps(ArrayList<android.content.ContentProviderOperation> ops, String authority) {
+        String[] result = new String[ops == null ? 0 : ops.size()];
+        if (ops == null || ops.isEmpty()) return result;
+        Context ctx = huaweiContext();
+        if (ctx == null) {
+            logStatic(Log.WARN, "[huawei-sms] context unavailable for root writer", null);
+            return result;
+        }
+        File tmp = new File(ctx.getCacheDir(), "mtm_hwsms_" + System.nanoTime() + ".par");
+        try {
+            Parcel p = Parcel.obtain();
+            p.writeTypedList(ops);
+            byte[] data = p.marshall();
+            p.recycle();
+            FileOutputStream fos = new FileOutputStream(tmp);
+            fos.write(data);
+            fos.close();
+            tmp.setReadable(true, false);
+            ctx.getCacheDir().setReadable(true, false);
+            ctx.getCacheDir().setExecutable(true, false);
+
+            String modApk = null;
+            try {
+                modApk = RootSmsWriter.class.getProtectionDomain().getCodeSource().getLocation().getPath();
+            } catch (Throwable ignored) {
+            }
+            if (modApk == null || !new File(modApk).exists()) {
+                modApk = ctx.getPackageManager().getApplicationInfo(MODULE_PKG_NAME, 0).sourceDir;
+            }
+            String helperApk = "/data/local/tmp/mtm_root_writer.apk";
+            String inRoot = "/data/local/tmp/mtm_hwsms_" + System.nanoTime() + ".par";
+            StringBuilder cmd = new StringBuilder();
+            cmd.append("cp ").append(shQuote(modApk)).append(" ").append(shQuote(helperApk)).append(".new")
+                    .append(" && mv -f ").append(shQuote(helperApk)).append(".new ").append(shQuote(helperApk))
+                    .append("; chmod 644 ").append(shQuote(helperApk)).append("; ");
+            cmd.append("cp ").append(shQuote(tmp.getAbsolutePath())).append(' ').append(shQuote(inRoot))
+                    .append(" && chmod 644 ").append(shQuote(inRoot)).append(" && ");
+            cmd.append("app_process -Djava.class.path=").append(shQuote(helperApk))
+                    .append(" /system/bin io.github.luoyangshovel.migratetome.RootSmsWriter ")
+                    .append(shQuote(inRoot)).append(' ').append(shQuote(authority)).append(" verbose");
+            cmd.append("; rm -f ").append(shQuote(inRoot));
+            SuResult sr = suExec(cmd.toString(), 180000L);
+            String out = sr.out == null ? "" : sr.out;
+            for (String line : out.split("\n")) {
+                String l = line.trim();
+                if (l.startsWith("MTM_SMS_URIS=")) {
+                    String val = l.substring("MTM_SMS_URIS=".length());
+                    String[] parts = val.split("\\|", -1);
+                    for (int i = 0; i < result.length && i < parts.length; i++) {
+                        if (!parts[i].isEmpty()) result[i] = parts[i];
+                    }
+                } else if (l.startsWith("MTM_SMS_RESULT=")) {
+                    logStatic(Log.INFO, "[huawei-sms] root writer " + l, null);
+                } else if (l.startsWith("MTM_SMS_ERR=") || l.startsWith("MTM_SMS_WARN=")) {
+                    logStatic(Log.WARN, "[huawei-sms] " + l, null);
+                }
+            }
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[huawei-sms] root apply exception", t);
+        } finally {
+            try { tmp.delete(); } catch (Throwable ignored) {
+            }
+        }
+        return result;
+    }
+
+    private void installHuaweiSmsHooks(ClassLoader loader) {
+        // On LG the app's own ContentResolver (non-default-SMS role is not enforced by SmsProvider here)
+        // inserts SMS natively and quickly. Spawning root app_process per 49 rows + per-row retry took
+        // 2.5 minutes for 1741 SMS and blocked the restore queue (apps stuck showing "正在导入数据").
+        // Order: native applyBatch/bulkInsert -> native per-row insert with filtered columns -> root helper.
+
+        // 1. ContentResolver.bulkInsert -> sms: native first, root filtered fallback.
+        try {
+            Method bulk = android.content.ContentResolver.class.getMethod(
+                    "bulkInsert", Uri.class, android.content.ContentValues[].class);
+            hook(bulk).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.sms.bulkInsert")
+                    .intercept(chain -> {
+                        Uri uri = (Uri) chain.getArg(0);
+                        if (uri == null || !"sms".equals(uri.getAuthority()) || !HUAWEI_PKG.equals(sActivePkg)) {
+                            return chain.proceed();
+                        }
+                        try {
+                            int r = (Integer) chain.proceed();
+                            if (r > 0) return r;
+                        } catch (Throwable t) {
+                            logStatic(Log.WARN, "[huawei-sms] native bulkInsert failed, trying root: " + t, null);
+                        }
+                        android.content.ContentValues[] vals = (android.content.ContentValues[]) chain.getArg(1);
+                        if (vals == null || vals.length == 0) return 0;
+                        Context ctx = huaweiContext();
+                        ArrayList<android.content.ContentProviderOperation> ops = new ArrayList<>(vals.length);
+                        for (android.content.ContentValues v : vals) {
+                            ops.add(android.content.ContentProviderOperation.newInsert(uri)
+                                    .withValues(huaweiFilterSmsValues(v, ctx)).build());
+                        }
+                        String[] uris = huaweiRootApplyOps(ops, "sms");
+                        int ok = 0;
+                        for (String u : uris) if (u != null) ok++;
+                        logStatic(Log.INFO, "[huawei-sms] root bulkInsert fallback " + ok + "/" + vals.length, null);
+                        return ok;
+                    });
+        } catch (Throwable t) {
+            xlog(Log.WARN, "[huawei-sms] bulkInsert hook failed", t);
+        }
+
+        // 2. ContentResolver.applyBatch -> authority "sms": native batch first, then native per-row insert,
+        //    and only then root helper. Always return non-null ContentProviderResult URIs where possible so
+        //    x4.d.f() counts success directly instead of falling back per row.
+        try {
+            Method ab = android.content.ContentResolver.class.getMethod(
+                    "applyBatch", String.class, ArrayList.class);
+            hook(ab).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.sms.applyBatch")
+                    .intercept(chain -> {
+                        String authority = (String) chain.getArg(0);
+                        if (!"sms".equals(authority) || !HUAWEI_PKG.equals(sActivePkg)) {
+                            return chain.proceed();
+                        }
+                        Object arg = chain.getArg(1);
+                        if (!(arg instanceof ArrayList) || ((ArrayList<?>) arg).isEmpty()) {
+                            return chain.proceed();
+                        }
+                        try {
+                            Object r = chain.proceed();
+                            if (r instanceof android.content.ContentProviderResult[]) {
+                                android.content.ContentProviderResult[] arr = (android.content.ContentProviderResult[]) r;
+                                boolean hasUri = false;
+                                for (android.content.ContentProviderResult cr : arr) {
+                                    if (cr != null && cr.uri != null) { hasUri = true; break; }
+                                }
+                                if (hasUri || arr.length > 0) return r;
+                            }
+                        } catch (Throwable t) {
+                            logStatic(Log.WARN, "[huawei-sms] native applyBatch failed, using native insert fallback: " + t, null);
+                        }
+                        ArrayList<?> origOps = (ArrayList<?>) chain.getArg(1);
+                        Context ctx = huaweiContext();
+                        ArrayList<android.content.ContentProviderOperation> cleanOps = new ArrayList<>(origOps.size());
+                        ArrayList<android.content.ContentValues> cleanVals = new ArrayList<>(origOps.size());
+                        for (Object o : origOps) {
+                            if (!(o instanceof android.content.ContentProviderOperation)) {
+                                return chain.proceed();
+                            }
+                            android.content.ContentProviderOperation op = (android.content.ContentProviderOperation) o;
+                            android.content.ContentValues v = huaweiExtractOpValues(op);
+                            android.content.ContentValues filtered = huaweiFilterSmsValues(v, ctx);
+                            cleanVals.add(filtered);
+                            cleanOps.add(android.content.ContentProviderOperation.newInsert(op.getUri())
+                                    .withValues(filtered).build());
+                        }
+                        android.content.ContentProviderResult[] out =
+                                new android.content.ContentProviderResult[origOps.size()];
+                        int needRoot = 0;
+                        for (int i = 0; i < out.length; i++) {
+                            Uri inserted = null;
+                            try {
+                                if (ctx != null) {
+                                    inserted = ctx.getContentResolver().insert(cleanOps.get(i).getUri(), cleanVals.get(i));
+                                }
+                            } catch (Throwable ignored) { }
+                            if (inserted == null) needRoot++;
+                            out[i] = new android.content.ContentProviderResult(inserted);
+                        }
+                        if (needRoot == out.length) {
+                            String[] uris = huaweiRootApplyOps(cleanOps, authority);
+                            for (int i = 0; i < out.length; i++) {
+                                if (uris[i] != null) out[i] = new android.content.ContentProviderResult(Uri.parse(uris[i]));
+                            }
+                        }
+                        return out;
+                    });
+        } catch (Throwable t) {
+            xlog(Log.WARN, "[huawei-sms] applyBatch hook failed", t);
+        }
+
+        // 3. ContentResolver.insert on content://sms -> try original, fall back to root with filtered columns.
+        try {
+            Method ins = android.content.ContentResolver.class.getMethod(
+                    "insert", Uri.class, android.content.ContentValues.class);
+            hook(ins).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.sms.insert")
+                    .intercept(chain -> {
+                        Uri uri = (Uri) chain.getArg(0);
+                        if (uri == null || !"sms".equals(uri.getAuthority()) || !HUAWEI_PKG.equals(sActivePkg)) {
+                            return chain.proceed();
+                        }
+                        android.content.ContentValues v = (android.content.ContentValues) chain.getArg(1);
+                        try {
+                            Uri orig = (Uri) chain.proceed();
+                            if (orig != null) return orig;
+                        } catch (Throwable ignored) {
+                        }
+                        Context ctx = huaweiContext();
+                        ArrayList<android.content.ContentProviderOperation> one = new ArrayList<>(1);
+                        one.add(android.content.ContentProviderOperation.newInsert(uri)
+                                .withValues(huaweiFilterSmsValues(v, ctx)).build());
+                        String[] uris = huaweiRootApplyOps(one, "sms");
+                        if (uris[0] != null) return Uri.parse(uris[0]);
+                        return null;
+                    });
+        } catch (Throwable t) {
+            xlog(Log.WARN, "[huawei-sms] insert hook failed", t);
+        }
+        xlog(Log.INFO, "[huawei-sms] root SMS insert/bulkInsert/applyBatch hooks installed", null);
+    }
+
+    /** Unlocks Huawei Phone Clone's native two-card home ("旧设备" + "新设备") on non-Huawei ROMs. */
+    private void installHuaweiDualRoleHooks(final ClassLoader loader) {
+        try {
+            final String crsaName = "com.huawei.android.clone.activity.sender.ChooseReceiveSendActivity";
+            final Class<?> crsaCls = Class.forName(crsaName, false, loader);
+            Class<?> baseActCls = Class.forName("com.huawei.android.common.activity.BaseActivity", false, loader);
+
+            // BaseActivity.n0() returns BackupUtils.R() (INSTALL_PACKAGES system permission), which gates
+            // the third-party home page to "old phone only". Scope the override to ChooseReceiveSendActivity
+            // so sender fragments / root-tip / other pages keep their native non-Huawei behavior.
+            hook(baseActCls.getDeclaredMethod("n0"))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.role.n0")
+                    .intercept(chain -> {
+                        Object r = chain.proceed();
+                        try {
+                            Object thiz = chain.getThisObject();
+                            if (thiz != null && crsaName.equals(thiz.getClass().getName())) {
+                                return Boolean.TRUE;
+                            }
+                        } catch (Throwable ignored) { }
+                        return r;
+                    });
+
+            hook(crsaCls.getDeclaredMethod("M2"))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.role.m2")
+                    .intercept(chain -> {
+                        Object r = chain.proceed();
+                        try {
+                            if (chain.getThisObject() instanceof Activity) {
+                                huaweiShowDualRoleHome((Activity) chain.getThisObject(), true);
+                            }
+                        } catch (Throwable t) {
+                            logStatic(Log.WARN, "[huawei-role] M2 post-ui adjust failed", t);
+                        }
+                        return r;
+                    });
+
+            hook(crsaCls.getDeclaredMethod("onResume"))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.role.onresume")
+                    .intercept(chain -> {
+                        Object r = chain.proceed();
+                        try {
+                            if (chain.getThisObject() instanceof Activity) {
+                                Activity act = (Activity) chain.getThisObject();
+                                int welcomeId = huaweiResId(act, "welcome_fragment");
+                                View welcome = welcomeId != 0 ? act.findViewById(welcomeId) : null;
+                                if (welcome == null || welcome.getVisibility() != View.VISIBLE) {
+                                    huaweiShowDualRoleHome(act, false);
+                                }
+                            }
+                        } catch (Throwable ignored) { }
+                        return r;
+                    });
+
+            xlog(Log.INFO, "[huawei-role] installed dual-role home hooks (n0/M2/onResume)", null);
+        } catch (Throwable t) {
+            xlog(Log.WARN, "[huawei-role] failed to install dual-role hooks", t);
+        }
+    }
+
+    private static int huaweiResId(Activity act, String name) {
+        try {
+            return act.getResources().getIdentifier(name, "id", HUAWEI_PKG);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static void huaweiSetViewVis(Activity act, String name, int vis) {
+        int id = huaweiResId(act, name);
+        if (id == 0) return;
+        View v = act.findViewById(id);
+        if (v != null && v.getVisibility() != vis) v.setVisibility(vis);
+    }
+
+    private static void huaweiShowDualRoleHome(Activity act, boolean forceAll) {
+        huaweiSetViewVis(act, "third_phone_layout", View.GONE);
+        huaweiSetViewVis(act, "old_phone_button", View.GONE);
+        huaweiSetViewVis(act, "image_third_home_page_ll", View.GONE);
+        huaweiSetViewVis(act, "image_third_home_page", View.GONE);
+
+        // Respect the brand-selection sub-page (select_old_phone_type_ll) once user chose new phone.
+        int typeLlId = huaweiResId(act, "select_old_phone_type_ll");
+        View typeLl = typeLlId != 0 ? act.findViewById(typeLlId) : null;
+        if (!forceAll && typeLl != null && typeLl.getVisibility() == View.VISIBLE) {
+            return;
+        }
+        huaweiSetViewVis(act, "ll_infos_all", View.VISIBLE);
+        huaweiSetViewVis(act, "layout_huawei_home", View.VISIBLE);
+        huaweiSetViewVis(act, "home_page_ll", View.VISIBLE);
+        huaweiSetViewVis(act, "entry_column_layout", View.VISIBLE);
+        huaweiSetViewVis(act, "receive_send_entry", View.VISIBLE);
+        huaweiSetViewVis(act, "select_old_phone", View.VISIBLE);
+        huaweiSetViewVis(act, "select_new_phone", View.VISIBLE);
+        huaweiSetViewVis(act, "old_phone_btn", View.VISIBLE);
+        huaweiSetViewVis(act, "tv_new_phone_ll", View.VISIBLE);
+        String[] clickable = {"select_old_phone", "select_new_phone"};
+        for (String n : clickable) {
+            int id = huaweiResId(act, n);
+            View v = id != 0 ? act.findViewById(id) : null;
+            if (v != null) {
+                v.setEnabled(true);
+                v.setClickable(true);
+            }
+        }
+        if (forceAll) huaweiSetViewVis(act, "welcome_fragment", View.GONE);
+    }
+
+    /** Disables Huawei-only USB NCM/wwan clone path (NetworkManagerEx / BaseNetworkObserverEx are ROM-only). */
+    private void installHuaweiUsbDisableHooks(ClassLoader loader) {
+        try {
+            // g3() is the global isUsbConnect flag used across ScanQrCode*/CloneProt flows; keeping it false
+            // routes everything through the normal Wi-Fi/softAP path.
+            Class<?> ndCls = Class.forName("n6.d", false, loader);
+            hook(ndCls.getDeclaredMethod("g3"))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.usb.g3")
+                    .intercept(chain -> Boolean.FALSE);
+
+            // h9.c.g() is isSupportUsbTransfer (default field value true); false prevents U1()/d2() from
+            // auto-selecting USB connect mode now that ChooseReceiveSendActivity.n0() is true.
+            Class<?> h9cCls = Class.forName("h9.c", false, loader);
+            hook(h9cCls.getDeclaredMethod("g"))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.usb.h9c_g")
+                    .intercept(chain -> Boolean.FALSE);
+
+            // NOTE: do NOT call i7d.getDeclaredMethods(): it resolves g()'s return type
+            // InterfaceConfigurationEx which is missing on non-Huawei ROMs and throws NoClassDefFoundError.
+            Class<?> i7d = Class.forName("i7.d", false, loader);
+            Object[][] specs = {
+                {"b", new Class<?>[]{String.class}, Boolean.FALSE},
+                {"c", new Class<?>[]{String.class}, Boolean.FALSE},
+                {"g", new Class<?>[]{String.class}, null},
+                {"n", new Class<?>[0], null},
+                {"q", new Class<?>[]{String.class}, null},
+                {"r", new Class<?>[]{android.content.Context.class, boolean.class, boolean.class}, null},
+                {"s", new Class<?>[0], null},
+                {"t", new Class<?>[0], null},
+                {"v", new Class<?>[]{android.content.Context.class}, null},
+            };
+            int usbHooked = 0;
+            for (Object[] sp : specs) {
+                String name = (String) sp[0];
+                try {
+                    java.lang.reflect.Method m = i7d.getDeclaredMethod(name, (Class<?>[]) sp[1]);
+                    final Object rVal = sp[2];
+                    hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .setId("mtm:huawei.usb.i7d_" + name)
+                            .intercept(chain -> rVal);
+                    usbHooked++;
+                } catch (Throwable t) {
+                    xlog(Log.WARN, "[huawei-usb] skip i7.d." + name + ": " + t, null);
+                }
+            }
+
+            // SubUserUtil.c() calls UserManager.getUsers() (needs MANAGE_USERS) once c0.e() is enabled.
+            // Treat SecurityException as "no privacy/sub user" instead of crashing main-thread handshake.
+            Class<?> t3kCls = Class.forName("t3.k", false, loader);
+            hook(t3kCls.getDeclaredMethod("c", android.content.Context.class))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.user.subuser_c")
+                    .intercept(chain -> {
+                        try {
+                            return chain.proceed();
+                        } catch (Throwable t) {
+                            logStatic(Log.WARN, "[huawei-user] t3.k.c fallback false: " + t.getMessage(), null);
+                            return Boolean.FALSE;
+                        }
+                    });
+
+            // Global safety net for all UserManager.getUsers() callers (a7.b.d launcher-app query,
+            // c3.a AppTwinUtil, o4.e shortcuts, t3.k.c, etc.): MANAGE_USERS is missing on non-root ROMs.
+            hook(android.os.UserManager.class.getDeclaredMethod("getUsers"))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.user.getUsers_all")
+                    .intercept(chain -> {
+                        try {
+                            return chain.proceed();
+                        } catch (Throwable t) {
+                            logStatic(Log.WARN, "[huawei-user] UserManager.getUsers fallback to self: " + t.getMessage(), null);
+                            Class<?> uiCls = Class.forName("android.content.pm.UserInfo");
+                            Object self = uiCls.getConstructor(int.class, String.class, int.class)
+                                    .newInstance(android.os.Process.myUid() / 100000, "owner", 0);
+                            java.util.List<Object> list = new java.util.ArrayList<>();
+                            list.add(self);
+                            return list;
+                        }
+                    });
+
+            // o4.e.R (launcher shortcut icons) references missing ROM class UserHandleEx and returns
+            // Map<Integer, List<ShortcutInfo>>. Degrade gracefully to an empty map on non-Huawei ROMs.
+            Class<?> o4eCls = Class.forName("o4.e", false, loader);
+            hook(o4eCls.getDeclaredMethod("R", android.content.Context.class))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.rom.o4e_shortcut_R")
+                    .intercept(chain -> {
+                        try {
+                            return chain.proceed();
+                        } catch (Throwable t) {
+                            logStatic(Log.WARN, "[huawei-rom] o4.e.R fallback empty map: " + t, null);
+                            return new java.util.HashMap<Integer, java.util.List<android.content.pm.ShortcutInfo>>();
+                        }
+                    });
+
+            // i6.d.T (packOobeFastCloneCapacityInfo) calls BuildEx.getUDID() which is absent on non-Huawei
+            // ROMs and not caught by its own catch clauses; it runs unconditionally on Wi-Fi connect (j3).
+            // On failure emit complete JSON with OOBE fast clone disabled so the receiver's parser succeeds.
+            Class<?> i6dCls = Class.forName("i6.d", false, loader);
+            hook(i6dCls.getDeclaredMethod("T", boolean.class, android.content.Context.class, String.class, boolean.class))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.rom.i6d_oobe_T")
+                    .intercept(chain -> {
+                        try {
+                            return chain.proceed();
+                        } catch (Throwable t) {
+                            logStatic(Log.WARN, "[huawei-rom] i6.d.T OOBE fallback JSON: " + t, null);
+                            org.json.JSONObject o = new org.json.JSONObject();
+                            o.put("isSupportOobeFastClone", false);
+                            o.put("hasKeyGardSecure", 0);
+                            o.put("guideTypeOld", 0);
+                            o.put("other_info", "");
+                            o.put("passWord_info", chain.getArg(2) != null ? chain.getArg(2) : "");
+                            o.put("hasNetWork", true);
+                            o.put("isChildUser", false);
+                            o.put("hwid_login", false);
+                            return o.toString();
+                        }
+                    });
+
+            xlog(Log.INFO, "[huawei-usb] USB clone disabled (i7.d hooks=" + usbHooked + ") and ROM/user guards installed", null);
+        } catch (Throwable t) {
+            xlog(Log.WARN, "[huawei-usb] failed to install USB disable hooks", t);
+        }
+    }
+
+    private void installHuaweiAppDataSizeHooks(ClassLoader loader) {
+        // Populate AppSizeBean field "c" (appDataSize) using StorageStatsManager directly,
+        // bypassing l$a.f4215d (= a.f0(ctx)) which is false on non-Huawei ROMs.
+        // Note: fields resolved dynamically by type or verified DEX names (NOT jadx --deobf names).
+        try {
+            final Class<?> lOuterCls = Class.forName("com.huawei.android.backup.service.logic.l", false, loader);
+            final Class<?> lInnerCls = Class.forName("com.huawei.android.backup.service.logic.l$a", false, loader);
+            final Class<?> beanCls = Class.forName("com.huawei.android.backup.filelogic.appdata.model.AppSizeBean", false, loader);
+
+            final Field ctxField;
+            final Field dataMapField;
+            final Field outerField;
+            Field cf = null, dmf = null, of = null;
+            for (Field f : lInnerCls.getDeclaredFields()) {
+                if (f.getType() == Context.class) cf = f;
+                else if (java.util.HashMap.class.isAssignableFrom(f.getType())) dmf = f;
+                else if (f.getType() == lOuterCls) of = f;
+            }
+            ctxField = cf; dataMapField = dmf; outerField = of;
+            Field outMapField = null;
+            for (Field f : lOuterCls.getDeclaredFields()) {
+                if (f.getType() == java.util.concurrent.ConcurrentHashMap.class) { outMapField = f; break; }
+            }
+            final Field fOutMap = outMapField;
+            if (ctxField == null || dataMapField == null || outerField == null || fOutMap == null) {
+                throw new IllegalStateException("l$a field lookup incomplete: ctx=" + ctxField + " dm=" + dataMapField + " outer=" + outerField + " outMap=" + fOutMap);
+            }
+            ctxField.setAccessible(true);
+            dataMapField.setAccessible(true);
+            outerField.setAccessible(true);
+            fOutMap.setAccessible(true);
+
+            final Field beanDataField = beanCls.getDeclaredField("c"); // appDataSize (jadx f4158c -> dex field c)
+            beanDataField.setAccessible(true);
+            final Method beanSetDataM = beanCls.getMethod("h", long.class);
+            final java.lang.reflect.Constructor<?> beanCtor = beanCls.getConstructor(String.class);
+
+            hook(lInnerCls.getDeclaredMethod("b", String.class))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.size.l_inner_b")
+                    .intercept(chain -> Boolean.TRUE);
+
+            hook(lInnerCls.getDeclaredMethod("e", java.util.ArrayList.class))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.size.l_inner_e")
+                    .intercept(chain -> {
+                        Object res = chain.proceed();
+                        try {
+                            Object thiz = chain.getThisObject();
+                            Context ctx = (Context) ctxField.get(thiz);
+                            if (ctx == null) ctx = appContext;
+                            java.util.ArrayList<?> pkgs = (java.util.ArrayList<?>) chain.getArg(0);
+                            if (ctx != null && pkgs != null) {
+                                android.app.usage.StorageStatsManager ssm =
+                                        (android.app.usage.StorageStatsManager) ctx.getSystemService(Context.STORAGE_STATS_SERVICE);
+                                android.content.pm.PackageManager pm = ctx.getPackageManager();
+                                android.os.UserHandle userHandle = android.os.Process.myUserHandle();
+                                java.util.HashMap<String, Long> sizes = new java.util.HashMap<>();
+                                int nonZero = 0;
+                                long sample = 0;
+                                for (Object o : pkgs) {
+                                    String pkg = (String) o;
+                                    long sz = 0;
+                                    try {
+                                        android.content.pm.ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+                                        android.app.usage.StorageStats st = ssm.queryStatsForPackage(ai.storageUuid, pkg, userHandle);
+                                        sz = st.getDataBytes() - st.getCacheBytes();
+                                        if (sz < 0) sz = st.getDataBytes();
+                                    } catch (Throwable ignored) {}
+                                    if (sz > 0) { sizes.put(pkg, sz); nonZero++; if (sample == 0) sample = sz; }
+                                }
+                                dataMapField.set(thiz, sizes);
+
+                                Object outer = outerField.get(thiz);
+                                if (outer != null) {
+                                    Object omObj = fOutMap.get(outer);
+                                    if (omObj instanceof java.util.Map) {
+                                        java.util.Map<Object, Object> om = (java.util.Map<Object, Object>) omObj;
+                                        int updated = 0;
+                                        for (Object o : pkgs) {
+                                            String pkg = (String) o;
+                                            Long v = sizes.get(pkg);
+                                            if (v == null) continue;
+                                            try {
+                                                Object entry = om.get(pkg);
+                                                android.os.Bundle b = (entry instanceof android.os.Bundle) ? (android.os.Bundle) entry : new android.os.Bundle();
+                                                android.os.Parcelable bean = b.getParcelable("appSizeDetail");
+                                                if (bean == null) bean = (android.os.Parcelable) beanCtor.newInstance(pkg);
+                                                beanSetDataM.invoke(bean, v);
+                                                beanDataField.setLong(bean, v);
+                                                b.putParcelable("appSizeDetail", bean);
+                                                om.put(pkg, b);
+                                                updated++;
+                                            } catch (Throwable ignored) {}
+                                        }
+                                        logStatic(Log.INFO, "[huawei-size] computed SSM data size nonZero=" + nonZero + "/" + pkgs.size()
+                                                + " sample=" + sample + " beanUpdated=" + updated, null);
+                                    }
+                                }
+                            }
+                        } catch (Throwable t) {
+                            logStatic(Log.WARN, "[huawei-size] refill AppSizeBean failed: " + t, t);
+                        }
+                        return res;
+                    });
+        } catch (Throwable t) {
+            xlog(Log.WARN, "[huawei-size] l$a preload size hooks failed", t);
+        }
+
+        // Hide "由于权限限制，暂不支持从非华为手机迁移应用数据" banner on AbsAppModuleSelectFragment.
+        try {
+            Class<?> fragCls = Class.forName("com.huawei.android.common.fragment.AbsAppModuleSelectFragment", false, loader);
+            hook(fragCls.getDeclaredMethod("onCreateView", android.view.LayoutInflater.class, android.view.ViewGroup.class, android.os.Bundle.class))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.size.banner_hide")
+                    .intercept(chain -> {
+                        Object view = chain.proceed();
+                        try {
+                            Object thiz = chain.getThisObject();
+                            Field ef = thiz.getClass().getField("E");
+                            Object tv = ef.get(thiz);
+                            if (tv instanceof android.view.View) {
+                                ((android.view.View) tv).setVisibility(8);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        return view;
+                    });
+        } catch (Throwable t) {
+            xlog(Log.WARN, "[huawei-size] hide explanation banner hook failed", t);
+        }
+
+        // Show "应用：xx，数据：yy" label (n5.w.c.f -> true) and suppress WeChat "不支持迁移数据" row tip.
+        try {
+            final Class<?> itemViewCls = Class.forName("n5.w$c", false, loader);
+            final Class<?> itemCls = Class.forName("i3.a", false, loader);
+            final Class<?> jConstCls = Class.forName("t2.j", false, loader);
+            final int noWechatDataResId = jConstCls.getField("no_support_wechat_data").getInt(null);
+
+            final Method itemPkgM = itemCls.getMethod("B0");
+            hook(itemViewCls.getDeclaredMethod("f", android.content.Context.class, itemCls))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.size.show_app_and_data")
+                    .intercept(chain -> {
+                        if (shouldRestrictAppDataForUnhookedPeer()) {
+                            Object aVar = chain.getArg(1);
+                            String pkg = aVar != null ? (String) itemPkgM.invoke(aVar) : null;
+                            if (!isHuaweiTrustListApp(pkg)) {
+                                return Boolean.FALSE;
+                            }
+                        }
+                        return Boolean.TRUE;
+                    });
+
+            hook(itemViewCls.getDeclaredMethod("j", itemCls, boolean.class, android.content.res.Resources.class))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.size.hide_wechat_tip")
+                    .intercept(chain -> {
+                        try {
+                            Object aVar = chain.getArg(0);
+                            if (aVar != null) {
+                                Method nameM = itemCls.getMethod("A0");
+                                Method pkgM = itemCls.getMethod("B0");
+                                Method iconM = itemCls.getMethod("w0");
+                                String label = (String) nameM.invoke(aVar);
+                                String pkg = (String) pkgM.invoke(aVar);
+                                Object icon = iconM.invoke(aVar);
+                                Context c = appContext;
+                                android.content.pm.PackageManager pm = c != null ? c.getPackageManager() : null;
+                                if (pm != null && pkg != null && (label == null || label.isEmpty() || icon == null)) {
+                                    String fixedLabel = label;
+                                    if (fixedLabel == null || fixedLabel.isEmpty()) {
+                                        try {
+                                            fixedLabel = String.valueOf(pm.getApplicationInfo(pkg, 0).loadLabel(pm));
+                                        } catch (Throwable ignored) {}
+                                        if (fixedLabel == null || fixedLabel.isEmpty() || "null".equals(fixedLabel)) fixedLabel = pkg;
+                                        itemCls.getMethod("Y0", String.class).invoke(aVar, fixedLabel);
+                                    }
+                                    android.graphics.drawable.Drawable fixedIcon = (icon instanceof android.graphics.drawable.Drawable) ? (android.graphics.drawable.Drawable) icon : null;
+                                    if (fixedIcon == null) {
+                                        try { fixedIcon = pm.getApplicationIcon(pkg); } catch (Throwable ignored) {}
+                                        if (fixedIcon == null) fixedIcon = pm.getDefaultActivityIcon();
+                                        itemCls.getMethod("T0", android.graphics.drawable.Drawable.class).invoke(aVar, fixedIcon);
+                                    }
+                                    logStatic(Log.WARN, "[huawei-size] repaired blank item pkg=" + pkg + " label=" + fixedLabel + " hadLabel=" + (label != null && !label.isEmpty()), null);
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                        Object r = chain.proceed();
+                        try {
+                            Object thiz = chain.getThisObject();
+                            android.content.res.Resources res = (android.content.res.Resources) chain.getArg(2);
+                            Field tvF = itemViewCls.getDeclaredField("c");
+                            tvF.setAccessible(true);
+                            Object tvObj = tvF.get(thiz);
+                            if (tvObj instanceof android.widget.TextView && res != null) {
+                                android.widget.TextView tv = (android.widget.TextView) tvObj;
+                                if (tv.getVisibility() == 0 && tv.getText() != null
+                                        && tv.getText().toString().equals(res.getString(noWechatDataResId))) {
+                                    tv.setVisibility(8);
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        return r;
+                    });
+            xlog(Log.INFO, "[huawei-size] appDataSize preload + UI label hooks installed", null);
+        } catch (Throwable t) {
+            xlog(Log.WARN, "[huawei-size] UI label hooks failed", t);
+        }
+    }
+
+    private static final java.util.concurrent.atomic.AtomicBoolean HUAWEI_AP_BUSY = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    private void installHuaweiHotspotHooks(ClassLoader loader) {
+        try {
+            final Class<?> cCls = Class.forName("o9.c", false, loader);
+            final Method typeM = cCls.getMethod("getType");
+            final Method vM = cCls.getDeclaredMethod("v", String.class, String.class);
+            vM.setAccessible(true);
+            final Method tM = cCls.getDeclaredMethod("t");
+            tM.setAccessible(true);
+
+            java.lang.reflect.Field wrf = null;
+            for (java.lang.reflect.Field f : cCls.getDeclaredFields()) {
+                if (f.getType() == java.lang.ref.WeakReference.class) { wrf = f; break; }
+            }
+            final java.lang.reflect.Field wrField = wrf;
+            if (wrField != null) wrField.setAccessible(true);
+
+            final ClassLoader fLoader = loader;
+            hook(cCls.getDeclaredMethod("run"))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.hotspot.run")
+                    .intercept(chain -> {
+                        Object self = chain.getThisObject();
+                        int type = (Integer) typeM.invoke(self);
+                        if (type == 1) {
+                            huaweiOpenHotspotRoot(self, vM, tM, fLoader);
+                            return null;
+                        } else if (type == 2) {
+                            huaweiCloseHotspotRoot(self, wrField, fLoader);
+                            return null;
+                        }
+                        return chain.proceed();
+                    });
+            xlog(Log.INFO, "[huawei-ap] o9.c hotspot open/close hooked for root SoftAP", null);
+        } catch (Throwable t) {
+            xlog(Log.WARN, "[huawei-ap] failed to install hotspot hooks", t);
+        }
+    }
+
+    private String huaweiHelperApkPrep() {
+        String modApk = null;
+        try {
+            modApk = RootSoftApHelper.class.getProtectionDomain().getCodeSource().getLocation().getPath();
+        } catch (Throwable ignored) {}
+        if (modApk == null || !new File(modApk).exists()) {
+            try {
+                Context ctx = appContext;
+                if (ctx != null) {
+                    modApk = ctx.getPackageManager().getApplicationInfo("io.github.luoyangshovel.migratetome", 0).sourceDir;
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (modApk == null || !new File(modApk).exists()) return null;
+        String helperApk = "/data/local/tmp/mtm_root_writer.apk";
+        return "cp " + shQuote(modApk) + " " + shQuote(helperApk) + ".new"
+                + " 2>/dev/null && mv -f " + shQuote(helperApk) + ".new " + shQuote(helperApk)
+                + " 2>/dev/null; chmod 644 " + shQuote(helperApk) + " 2>/dev/null; ";
+    }
+
+    private void huaweiOpenHotspotRoot(final Object self, final Method vM, final Method tM, ClassLoader loader) {
+        if (!HUAWEI_AP_BUSY.compareAndSet(false, true)) {
+            logStatic(Log.INFO, "[huawei-ap] open already in progress, skip duplicate", null);
+            return;
+        }
+        try {
+            Class<?> haCls = Class.forName("h9.a", false, loader);
+            Object ha = haCls.getMethod("f").invoke(null);
+            String ssid = (String) haCls.getMethod("m").invoke(ha);
+            String pwd = (String) haCls.getMethod("t").invoke(ha);
+            if (ssid == null || ssid.isEmpty() || pwd == null || pwd.length() < 8) {
+                logStatic(Log.WARN, "[huawei-ap] h9.a ssid/pwd missing ssid=" + ssid + " pwdLen=" + (pwd == null ? -1 : pwd.length()), null);
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                    try { tM.invoke(self); } catch (Throwable ignored) {}
+                });
+                return;
+            }
+            try { haCls.getMethod("d0", boolean.class).invoke(ha, true); } catch (Throwable ignored) {}
+
+            String prep = huaweiHelperApkPrep();
+            if (prep == null) {
+                logStatic(Log.WARN, "[huawei-ap] helper apk path unavailable", null);
+                return;
+            }
+            String logPath = "/data/local/tmp/mtm_softap_run.log";
+            String daemonCmd = prep
+                    + "rm -f " + shQuote(logPath) + "; "
+                    + "setsid app_process -Djava.class.path=/data/local/tmp/mtm_root_writer.apk /system/bin "
+                    + "io.github.luoyangshovel.migratetome.RootSoftApHelper daemon "
+                    + shQuote(ssid) + " " + shQuote(pwd)
+                    + " > " + shQuote(logPath) + " 2>&1 < /dev/null &";
+            suExecOneShot(daemonCmd, 15000L);
+
+            String okLine = null;
+            boolean failed = false;
+            long deadline = System.currentTimeMillis() + 25000L;
+            String tailLog = "";
+            while (System.currentTimeMillis() < deadline) {
+                try { Thread.sleep(300); } catch (InterruptedException ignored) {}
+                SuResult r = suExec("cat " + shQuote(logPath) + " 2>/dev/null", 4000L);
+                String out = r.out == null ? "" : r.out;
+                tailLog = out;
+                if (out.contains("MTM_AP_READY")) { okLine = out; break; }
+                if (out.contains("MTM_AP_FAIL")) { failed = true; break; }
+            }
+            if (okLine != null) {
+                logStatic(Log.INFO, "[huawei-ap] root SoftAP ready for new-phone role: " + tailLog.trim().replace('\n', ' '), null);
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                    try { vM.invoke(self, ssid, pwd); } catch (Throwable t) {
+                        logStatic(Log.WARN, "[huawei-ap] invoke v(ssid,pwd) failed: " + t, null);
+                    }
+                });
+            } else {
+                logStatic(Log.WARN, "[huawei-ap] root SoftAP failed failed=" + failed + " log=" + tailLog.trim(), null);
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                    try { tM.invoke(self); } catch (Throwable ignored) {}
+                });
+            }
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[huawei-ap] open hotspot exception: " + t, t);
+        } finally {
+            HUAWEI_AP_BUSY.set(false);
+        }
+    }
+
+    private void huaweiCloseHotspotRoot(final Object self, java.lang.reflect.Field wrField, ClassLoader loader) {
+        try {
+            String prep = huaweiHelperApkPrep();
+            if (prep != null) {
+                String stopCmd = prep + "app_process -Djava.class.path=/data/local/tmp/mtm_root_writer.apk /system/bin "
+                        + "io.github.luoyangshovel.migratetome.RootSoftApHelper stop";
+                SuResult sr = suExec(stopCmd, 25000L);
+                logStatic(Log.INFO, "[huawei-ap] root SoftAP closed: " + (sr.out == null ? "" : sr.out.trim()), null);
+            }
+            try {
+                Class<?> m9a = Class.forName("m9.a", false, loader);
+                m9a.getMethod("c", Context.class, boolean.class).invoke(null, appContext, false);
+            } catch (Throwable ignored) {}
+            try {
+                Class<?> p9j = Class.forName("p9.j", false, loader);
+                Object inst = p9j.getMethod("x").invoke(null);
+                p9j.getMethod("t0", boolean.class).invoke(inst, false);
+            } catch (Throwable ignored) {}
+            Object wrObj = wrField != null ? wrField.get(self) : null;
+            if (wrObj instanceof java.lang.ref.WeakReference) {
+                Object h = ((java.lang.ref.WeakReference<?>) wrObj).get();
+                if (h instanceof android.os.Handler) {
+                    ((android.os.Handler) h).sendEmptyMessage(1105);
+                }
+            }
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[huawei-ap] close hotspot exception: " + t, null);
+        }
+    }
+
+    // Peer hook detection for old-device app data policy.
+    // State values: 0 = inactive / new-device mode (keep data option open),
+    //               1 = old-device session and peer new phone is hooked by MigrateToMe (open),
+    //               2 = old-device session and peer is NOT hooked (restrict to trust-list data).
+    private static final String HUAWEI_MTM_HOOK_KEY = "mtmAppDataHook";
+    private static volatile int sHuaweiPeerStateMem = -1;
+    private static volatile long sHuaweiPeerStateFileReadAt = 0L;
+    private static volatile int sHuaweiPeerStateFileCache = 0;
+    private static volatile Method sHuaweiR0Method = null;
+
+    private File huaweiPeerStateFile() {
+        try {
+            if (appContext != null && appContext.getFilesDir() != null) {
+                return new File(appContext.getFilesDir(), "mtm_peer_state");
+            }
+        } catch (Throwable ignored) {}
+        return new File("/data/data/" + HUAWEI_PKG + "/files/mtm_peer_state");
+    }
+
+    private void writeHuaweiPeerState(int state) {
+        sHuaweiPeerStateMem = state;
+        try {
+            File f = huaweiPeerStateFile();
+            File parent = f.getParentFile();
+            if (parent != null && !parent.exists()) parent.mkdirs();
+            File tmp = new File(f.getPath() + ".tmp");
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp);
+            try {
+                fos.write(String.valueOf(state).getBytes("UTF-8"));
+            } finally {
+                fos.close();
+            }
+            tmp.renameTo(f);
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[huawei-peer] write peer state failed: " + t, null);
+        }
+    }
+
+    private int readHuaweiPeerState() {
+        if (HUAWEI_PKG.equals(getCurrentProcessNameSafe()) && sHuaweiPeerStateMem >= 0) {
+            return sHuaweiPeerStateMem;
+        }
+        long now = System.currentTimeMillis();
+        if (now - sHuaweiPeerStateFileReadAt < 800L) return sHuaweiPeerStateFileCache;
+        sHuaweiPeerStateFileReadAt = now;
+        int val = sHuaweiPeerStateFileCache;
+        try {
+            File f = huaweiPeerStateFile();
+            if (f.exists()) {
+                byte[] buf = new byte[16];
+                java.io.FileInputStream fis = new java.io.FileInputStream(f);
+                int n;
+                try { n = fis.read(buf); } finally { fis.close(); }
+                if (n > 0) {
+                    char c = (char) buf[0];
+                    if (c == '1') val = 1;
+                    else if (c == '2') val = 2;
+                    else val = 0;
+                }
+            }
+        } catch (Throwable ignored) {}
+        sHuaweiPeerStateFileCache = val;
+        return val;
+    }
+
+    private static boolean shouldRestrictAppDataForUnhookedPeer() {
+        try {
+            MainModule self = sInstanceForPeerState;
+            return self != null && self.readHuaweiPeerState() == 2;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static volatile MainModule sInstanceForPeerState;
+
+    private boolean isHuaweiTrustListApp(String pkg) {
+        if (pkg == null || pkg.length() == 0) return true;
+        try {
+            Method m = sHuaweiR0Method;
+            if (m == null) {
+                ClassLoader cl = sTargetLoader;
+                Class<?> aCls = Class.forName("com.huawei.android.backup.service.utils.a", false, cl);
+                m = aCls.getDeclaredMethod("r0", Context.class, String.class);
+                m.setAccessible(true);
+                sHuaweiR0Method = m;
+            }
+            Context ctx = appContext;
+            if (ctx == null) return true;
+            Object r = m.invoke(null, ctx, pkg);
+            return Boolean.TRUE.equals(r);
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[huawei-peer] r0 trust-list check failed for " + pkg + ": " + t, null);
+            return true;
+        }
+    }
+
+    private void installHuaweiPeerHookStateHooks(ClassLoader loader) {
+        sInstanceForPeerState = this;
+        try {
+            // 1. Advertise our hook marker in outgoing capacity JSON (10004 from old, 20001 from new).
+            Class<?> capCls = Class.forName("n6.b", false, loader);
+            hook(capCls.getDeclaredMethod("L0"))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.peer.packCapacity")
+                    .intercept(chain -> {
+                        Object res = chain.proceed();
+                        try {
+                            if (res instanceof String) {
+                                org.json.JSONObject o = new org.json.JSONObject((String) res);
+                                o.put(HUAWEI_MTM_HOOK_KEY, true);
+                                return o.toString();
+                            }
+                        } catch (Throwable t) {
+                            logStatic(Log.WARN, "[huawei-peer] pack marker failed: " + t, null);
+                        }
+                        return res;
+                    });
+
+            // 2. Old phone receives new phone capacity: record whether peer is hooked by MigrateToMe.
+            Class<?> oldProtCls = Class.forName("com.huawei.android.clone.cloneprotocol.protocol.CloneProtOldPhone", false, loader);
+            hook(oldProtCls.getDeclaredMethod("procCapacityInfo", String.class, boolean.class, boolean.class, String.class, boolean.class))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.peer.recvNewCap")
+                    .intercept(chain -> {
+                        Object arg0 = chain.getArg(0);
+                        try {
+                            boolean peerHooked = false;
+                            if (arg0 instanceof String) {
+                                peerHooked = new org.json.JSONObject((String) arg0).optBoolean(HUAWEI_MTM_HOOK_KEY, false);
+                            }
+                            writeHuaweiPeerState(peerHooked ? 1 : 2);
+                            logStatic(Log.INFO, "[huawei-peer] old phone received new phone capacity, peer mtmHooked=" + peerHooked, null);
+                        } catch (Throwable t) {
+                            writeHuaweiPeerState(2);
+                            logStatic(Log.WARN, "[huawei-peer] parse peer capacity failed, fallback unhooked: " + t, null);
+                        }
+                        return chain.proceed();
+                    });
+
+            // 3. Role entry screens: reset state so previous sessions do not leak.
+            Class<?> showQrCls = Class.forName("com.huawei.android.clone.activity.receiver.ShowQRCodeActivity", false, loader);
+            hook(showQrCls.getDeclaredMethod("onCreate", android.os.Bundle.class))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.peer.newRoleReset")
+                    .intercept(chain -> {
+                        writeHuaweiPeerState(0);
+                        return chain.proceed();
+                    });
+
+            Class<?> scanQrCls = Class.forName("com.huawei.android.clone.activity.sender.ScanQrCodeActivity", false, loader);
+            hook(scanQrCls.getDeclaredMethod("onCreate", android.os.Bundle.class))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.peer.oldRoleScanEnter")
+                    .intercept(chain -> {
+                        writeHuaweiPeerState(2);
+                        return chain.proceed();
+                    });
+
+            xlog(Log.INFO, "[huawei-peer] peer hook detection + old-phone trust-list data gate hooks installed", null);
+        } catch (Throwable t) {
+            xlog(Log.WARN, "[huawei-peer] failed to install peer hook state hooks", t);
+        }
+    }
+
+    private void installHuaweiDfsNoopHooks(ClassLoader loader) {
+        // AiDfsUtil (p9.a) references Huawei-only WifiP2pManagerCommonEx and IWifiActionListener.
+        // l3.c0.l() is just SDK>30 (true on Android 16), so p9.a.b runs during transfer completion
+        // ("receive all file trans finish") and crashes main thread with NoClassDefFoundError.
+        try {
+            Class<?> aiDfsCls = Class.forName("p9.a", false, loader);
+            hook(aiDfsCls.getDeclaredMethod("b", Context.class, int.class, int.class))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.dfs.report_noop")
+                    .intercept(chain -> null);
+            hook(aiDfsCls.getDeclaredMethod("c", Context.class))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:huawei.dfs.request_noop")
+                    .intercept(chain -> null);
+            xlog(Log.INFO, "[huawei-dfs] AiDfsUtil b/c no-op hooks installed (avoid WifiP2pManagerCommonEx)", null);
+        } catch (Throwable t) {
+            xlog(Log.WARN, "[huawei-dfs] failed to install AiDfsUtil no-op hooks", t);
+        }
+    }
+
+    /** Skips restoring "系统设置" group (type 508) sub-items on the receiver and reports native restore failure. */
+    private void installHuaweiSystemSettingSkipHooks(final ClassLoader loader) {
+        final java.util.Set<String> settingKeys = new java.util.HashSet<>(java.util.Arrays.asList(
+                "other", "alarm", "bookmark", "calendar", "notepad", "Memo", "weather", "HWlanucher", "harassment",
+                "smartcare", "phoneManager", "soundrecorder", "camera", "fmradio", "systemUI", "baiduInput",
+                "callRecorder", "HwIdOobe", "sns", "wallpaper", "setting", "clock", "smsSetting", "parentcontrol",
+                "gallerySettting", "vdriver", "calendarSetting", "hwKeyChain", "hidisk", "smartSuggestion",
+                "HiAIDecision", "email", "dataManagementServices", "desktopMyFile", "desktopSystemUI",
+                "huaweiBrowser", "motionService", "Celia Suggestions", "HuaweiHiAi", "DigitalBalance",
+                "CeliaKeyboard", "NumberIdentity", "EmergencyInfo", "CallSetting", "ContactsSettings",
+                "ScanBusinessCard", "filemanager", "HwResolver", "AISearch", "NavigationDock", "MeeTime", "iAware",
+                "HiNote", "HwSettingOobe", "phoneservice", "remoteController", "magazineUnlock", "hwIReader", "hwouc",
+                "smartshot", "hiVoice", "screenRecorder", "smartSwipe", "hwDzRead", "HAware", "switcher", "Form",
+                "AiLens", "ScreenReader", "screenshot", "SuperDevice", "Tips", "Tipsove", "PrivacyCenter", "Wallet",
+                "PetalClip", "HuaweiVideo", "CallManager", "HiCreate", "ElderCare", "AudioManager", "ScamDetector",
+                "HuaweiHealth", "HuaWeiCloud", "HuaweiMusic"
+        ));
+        int dynamicCount = 0;
+        try {
+            Class<?> zg = Class.forName("z6.g", false, loader);
+            Object inst = zg.getMethod("q").invoke(null);
+            if (inst != null) {
+                Object mapObj = inst.getClass().getMethod("E").invoke(inst);
+                if (mapObj instanceof java.util.Map) {
+                    java.util.Map<?, ?> m = (java.util.Map<?, ?>) mapObj;
+                    java.util.Set<String> dyn = new java.util.HashSet<>();
+                    for (java.util.Map.Entry<?, ?> e : m.entrySet()) {
+                        if (e.getKey() instanceof String) {
+                            Object v = e.getValue();
+                            if (v instanceof Integer[] && ((Integer[]) v).length >= 3
+                                    && ((Integer[]) v)[2] != null && ((Integer[]) v)[2] == 508) {
+                                dyn.add((String) e.getKey());
+                            }
+                        }
+                    }
+                    if (dyn.size() >= 20) {
+                        settingKeys.addAll(dyn);
+                        dynamicCount = dyn.size();
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[huawei-setting] z6.g 508 map read failed, using static keys: " + t, null);
+        }
+        try {
+            Class<?> boCls = Class.forName("com.huawei.android.backup.service.logic.BackupObject", false, loader);
+            Class<?> storeCls = Class.forName("s3.c", false, loader);
+            final Method sendMsgM = boCls.getMethod("sendMsg", int.class, int.class, int.class,
+                    android.os.Handler.Callback.class, Object.class);
+            int hooked = 0;
+            // Hook openAndRestore on BackupObject and any subclass that overrides it (except app-install k4.*).
+            java.util.List<Class<?>> targets = new ArrayList<>();
+            targets.add(boCls);
+            for (String sub : new String[]{"k4.f", "k4.h", "k4.i"}) {
+                try { targets.add(Class.forName(sub, false, loader)); } catch (Throwable ignored) { }
+            }
+            // Only non-app classes need hooking; settings items inherit BackupObject.openAndRestore directly.
+            for (Class<?> cls : targets) {
+                if (cls != boCls) continue;
+                for (Method m : cls.getDeclaredMethods()) {
+                    if ("openAndRestore".equals(m.getName()) && m.getParameterTypes().length == 5) {
+                        hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                                .setId("mtm:huawei.setting.skip.fail")
+                                .intercept(chain -> {
+                                    Object arg4 = chain.getArg(4);
+                                    String mod = arg4 instanceof String ? (String) arg4 : null;
+                                    if (mod != null && settingKeys.contains(mod)) {
+                                        logStatic(Log.INFO, "[huawei-setting] skip setting restore " + mod
+                                                + " -> native fail msg(5) and return 5", null);
+                                        try {
+                                            sendMsgM.invoke(chain.getThisObject(), 5, 0, 0,
+                                                    chain.getArg(2), chain.getArg(3));
+                                        } catch (Throwable t) {
+                                            logStatic(Log.WARN, "[huawei-setting] sendMsg(5) failed for " + mod + ": " + t, null);
+                                        }
+                                        return 5;
+                                    }
+                                    return chain.proceed();
+                                });
+                        hooked++;
+                    }
+                }
+            }
+            // k4.f (app modules) overrides openAndRestore; some setting apps use k4.f too. Intercept them via
+            // onCloneRestorePro only when module key is a setting key so settings never restore data.
+            for (String sub : new String[]{"k4.f", "k4.h", "k4.i"}) {
+                try {
+                    Class<?> fc = Class.forName(sub, false, loader);
+                    for (Method m : fc.getDeclaredMethods()) {
+                        if ("openAndRestore".equals(m.getName()) && m.getParameterTypes().length == 5) {
+                            hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                                    .setId("mtm:huawei.setting.skip.fail." + sub)
+                                    .intercept(chain -> {
+                                        Object arg4 = chain.getArg(4);
+                                        String mod = arg4 instanceof String ? (String) arg4 : null;
+                                        if (mod != null && settingKeys.contains(mod)) {
+                                            logStatic(Log.INFO, "[huawei-setting] skip setting app restore " + mod + " -> fail", null);
+                                            try {
+                                                sendMsgM.invoke(chain.getThisObject(), 5, 0, 0,
+                                                        chain.getArg(2), chain.getArg(3));
+                                            } catch (Throwable t) { }
+                                            return 5;
+                                        }
+                                        return chain.proceed();
+                                    });
+                            hooked++;
+                        }
+                    }
+                } catch (Throwable ignored) { }
+            }
+            logStatic(Log.INFO, "[huawei-setting] system-setting skip-fail hook installed (openAndRestore="
+                    + hooked + ", dynamic508=" + dynamicCount + ", totalKeys=" + settingKeys.size() + ")", null);
+        } catch (Throwable t) {
+            xlog(Log.WARN, "[huawei-setting] failed to install system-setting skip-fail hook", t);
+        }
+    }
+
+    private void installHuaweiCompatHooks(ClassLoader loader) {
+        installHuaweiPmsStubDex(loader);
+        installHuaweiPmsHooks(loader);
+        installHuaweiDfsNoopHooks(loader);
+        installHuaweiSystemSettingSkipHooks(loader);
+        installHuaweiPeerHookStateHooks(loader);
+        installHuaweiAppPolicyHooks(loader);
+        installHuaweiAppDataSizeHooks(loader);
+        installHuaweiInstallAndSystemHooks(loader);
+        installHuaweiSmsHooks(loader);
+        installHuaweiUsbDisableHooks(loader);
+        installHuaweiHotspotHooks(loader);
+
+        if (!huaweiRootPrepareDone) {
+            huaweiRootPrepareDone = true;
+            Thread t = new Thread(() -> {
+                try {
+                    suExecOneShot("appops set " + HUAWEI_PKG + " GET_USAGE_STATS allow; "
+                            + "appops set " + HUAWEI_PKG + " WRITE_SMS allow; "
+                            + "appops set " + HUAWEI_PKG + " MANAGE_EXTERNAL_STORAGE allow", 30000L);
+                } catch (Throwable ignored) {
+                }
+            }, "mtm-huawei-prepare");
+            t.setDaemon(true);
+            t.start();
+        }
+        xlog(Log.INFO, "[huawei] compat hooks installed for process=" + getCurrentProcessNameSafe(), null);
+    }
+
+    private static String getCurrentProcessNameSafe() {
+        try {
+            String pn = Application.getProcessName();
+            return pn != null ? pn : "?";
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
 }

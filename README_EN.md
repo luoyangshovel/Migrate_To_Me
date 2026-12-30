@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | English
 
-Migrate To Me is an LSPosed module based on [libxposed API 102](https://github.com/libxposed/api). It removes system restrictions imposed by phone vendors' phone-transfer apps on devices from other brands. Once installed, a rooted third-party device can use these official transfer apps to migrate data across brands.
+Migrate To Me is an LSPosed module based on libxposed API 102. It removes system restrictions imposed by phone vendors' phone-transfer apps on devices from other brands. Once installed, a rooted third-party device can use these official transfer apps to migrate data across brands.
 
 > [!WARNING]
 The only human-written file in this project is README.md; all other files are AI-generated (AIGC).
@@ -20,8 +20,9 @@ The only human-written file in this project is README.md; all other files are AI
 | 互传 (EasyShare, `com.vivo.easyshare`) | 7.7.0.1 (9700001) |
 | 荣耀换机克隆 (Honor Clone, `com.hihonor.android.clone`) | 162.0.1.300 (1620001300) |
 | 换机助手 (Meizu Data Migration, `com.meizu.datamigration`) | 12.1.1 (12001001) |
+| 华为手机克隆 (Huawei Phone Clone, `com.hicloud.android.clone`) | 14.5.0.810 (1410500810) |
 
-The apps listed above are all Mainland China versions. Due to differences in vendor systems, versions outside Mainland China may have issues such as inability to pair.
+The apps listed above are all Mainland China versions. Due to vendor system differences, there may be issues such as inability to pair with versions outside Mainland China, or other problems.
 
 ## Requirements
 
@@ -78,6 +79,7 @@ The build output is located at `app/build/outputs/apk/release/app-release.apk` a
 - Compatibility logic depends on the internal implementation of each transfer app. Updates to the target apps may break it, requiring re-adaptation.
 - If a restored app crashes, loses data, or shows permission errors, it is usually caused by version incompatibility of the target app itself or the original data state; you may try updating/reinstalling the target app and migrating again.
 - Limitations of the transfer apps themselves (for example, migration policies for chat history data) are original behavior of those apps; this module does not modify the actual data content.
+- When Huawei Phone Clone restores onto the target device, Data of apps outside Huawei's trust-list is migrated only when the peer (old phone) also has this module installed; otherwise, only the APKs are transferred.
 
 ---
 
