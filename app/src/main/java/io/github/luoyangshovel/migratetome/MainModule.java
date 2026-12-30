@@ -82,6 +82,7 @@ public class MainModule extends XposedModule {
     private static final String MOVER_PKG = "com.miui.huanji";
     private static final String EASYSHARE_PKG = "com.vivo.easyshare";
     private static final String HONOR_PKG = "com.hihonor.android.clone";
+    private static final String MEIZU_PKG = "com.meizu.datamigration";
     private static volatile boolean HONOR_SOFTAP_ACTIVE = false;
     private static final java.util.concurrent.ConcurrentHashMap<Integer, Object> HONOR_PMS_CALLBACKS = new java.util.concurrent.ConcurrentHashMap<>();
     private static final java.util.concurrent.atomic.AtomicInteger HONOR_PMS_SESSION_SEQ = new java.util.concurrent.atomic.AtomicInteger(5000);
@@ -165,10 +166,25 @@ public class MainModule extends XposedModule {
     private static volatile Context appContext;
     private static volatile AlertDialog activeDialog;
     private static volatile Activity dialogOwnerActivity;
+    private static volatile boolean ROOT_DIALOG_OVERLAY;
+    private static volatile boolean RISK_DIALOG_OVERLAY;
+    /** True while our own dialog.show() is executing (guards the foreign-dialog Dialog.show hook). */
+    private static final ThreadLocal<Boolean> MODULE_DIALOG_SHOWING = new ThreadLocal<>();
 
     /** Risk disclaimer dialog: checked AFTER root-gate dialog, shown once per app until 确定 is clicked. */
     private static final String RISK_PREFS_NAME = "migratetome_disclaimer";
     private static final String RISK_PREF_ACCEPTED = "accepted_v1";
+    /**
+     * Global "risk disclaimer accepted" flag lives in the MODULE app's own data dir
+     * (io.github.luoyangshovel.migratetome), so accepting once applies to every scoped transfer app.
+     * Accessed via root because hooks run inside the scoped app process.
+     */
+    private static final String MODULE_PKG_NAME = "io.github.luoyangshovel.migratetome";
+    private static final String RISK_GLOBAL_FLAG_PATH =
+            "/data/user/0/" + MODULE_PKG_NAME + "/files/migratetome_disclaimer_accepted";
+    /** 0 = unknown, 1 = accepted, 2 = not accepted */
+    private static final java.util.concurrent.atomic.AtomicInteger RISK_GLOBAL_STATE =
+            new java.util.concurrent.atomic.AtomicInteger(0);
     private static final int RISK_COUNTDOWN_SECONDS = 10;
     private static final AtomicBoolean RISK_ACCEPTED_SESSION = new AtomicBoolean(false);
     private static volatile String sModuleApkPath;
@@ -270,6 +286,18 @@ public class MainModule extends XposedModule {
             return;
         }
 
+        if (MEIZU_PKG.equals(pkg)) {
+            if (!mainProc) {
+                xlog(Log.INFO, "meizu: skip non-main process " + processName, null);
+                return;
+            }
+            if (!INSTALLED.compareAndSet(false, true)) return;
+            sTargetLoader = loader;
+            installMeizuCompatHooks(loader);
+            installCommonScopeHooks(loader, processName);
+            return;
+        }
+
         if (!mainProc) {
             xlog(Log.INFO, "generic static scope: skip non-main process " + processName, null);
             return;
@@ -304,6 +332,9 @@ public class MainModule extends XposedModule {
         Thread grantThread = new Thread(MainModule::grantTargetPrivileges, "mtm-root-grant");
         grantThread.setDaemon(true);
         grantThread.start();
+
+        // 4. Preload the global "risk disclaimer accepted" flag (stored in module app data dir).
+        preloadRiskAcceptedGlobal();
         xlog(Log.INFO, "[common] installed generic startup root-gate + silent-grant hooks for process="
                 + processName, null);
     }
@@ -342,6 +373,7 @@ public class MainModule extends XposedModule {
             loaded.add(MOVER_PKG);
             loaded.add(EASYSHARE_PKG);
             loaded.add(HONOR_PKG);
+            loaded.add(MEIZU_PKG);
         }
         sStaticScopePackages = loaded;
         return loaded.contains(pkg);
@@ -9942,6 +9974,71 @@ public class MainModule extends XposedModule {
         } catch (Throwable t) {
             xlog(Log.WARN, "failed to hook Activity.requestPermissions()", t);
         }
+
+        // Keep module dialogs on top: whenever the target shows another Dialog while one of ours is
+        // visible (and not rendered as a system overlay), re-add our dialog above the new one.
+        try {
+            Method dlgShow = android.app.Dialog.class.getDeclaredMethod("show");
+            hook(dlgShow)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("mtm:Dialog.show.topmost")
+                    .intercept(chain -> {
+                        Object self = chain.getThisObject();
+                        Object r = chain.proceed();
+                        try {
+                            if (MODULE_DIALOG_SHOWING.get() != null) return r;
+                            if (self == activeDialog || self == riskDialog) return r;
+                            AlertDialog root = activeDialog;
+                            AlertDialog risk = riskDialog;
+                            boolean rootShowing = root != null && root.isShowing();
+                            boolean riskShowing = risk != null && risk.isShowing();
+                            if ((rootShowing && !ROOT_DIALOG_OVERLAY)
+                                    || (!rootShowing && riskShowing && !RISK_DIALOG_OVERLAY)) {
+                                MAIN_HANDLER.postDelayed(MainModule::reassertModuleDialogOnTop, 120L);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        return r;
+                    });
+            xlog(Log.INFO, "hooked android.app.Dialog.show() to keep module dialogs on top", null);
+        } catch (Throwable t) {
+            xlog(Log.WARN, "failed to hook Dialog.show()", t);
+        }
+
+        // Same re-assert for app PopupWindows (dropdowns / custom popups) which can otherwise cover our dialog.
+        try {
+            Class<?> pwCls = android.widget.PopupWindow.class;
+            int hookedPw = 0;
+            for (Method m : pwCls.getDeclaredMethods()) {
+                if (!m.getName().equals("showAtLocation") && !m.getName().equals("showAsDropDown")) continue;
+                try {
+                    final int hookIdx = hookedPw;
+                    hook(m)
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .setId("mtm:PopupWindow." + m.getName() + "#" + hookIdx)
+                            .intercept(chain -> {
+                                Object r = chain.proceed();
+                                try {
+                                    AlertDialog root = activeDialog;
+                                    AlertDialog risk = riskDialog;
+                                    boolean rootShowing = root != null && root.isShowing();
+                                    boolean riskShowing = risk != null && risk.isShowing();
+                                    if ((rootShowing && !ROOT_DIALOG_OVERLAY)
+                                            || (!rootShowing && riskShowing && !RISK_DIALOG_OVERLAY)) {
+                                        MAIN_HANDLER.postDelayed(MainModule::reassertModuleDialogOnTop, 120L);
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                                return r;
+                            });
+                    hookedPw++;
+                } catch (Throwable ignored) {
+                }
+            }
+            xlog(Log.INFO, "hooked PopupWindow show x" + hookedPw + " to keep module dialogs on top", null);
+        } catch (Throwable t) {
+            xlog(Log.WARN, "failed to hook PopupWindow", t);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -10407,9 +10504,10 @@ public class MainModule extends XposedModule {
                 return;
             }
 
-            // Already showing on this exact Activity -> do nothing (dedup across lifecycle callbacks).
+            // Already showing -> nothing to do. Overlay dialogs stay on top across Activity switches.
             AlertDialog current = activeDialog;
-            if (current != null && current.isShowing() && dialogOwnerActivity == owner) {
+            if (current != null && current.isShowing()
+                    && (ROOT_DIALOG_OVERLAY || dialogOwnerActivity == owner)) {
                 return;
             }
             // Showing on an older Activity -> dismiss it and re-anchor on the new foreground Activity.
@@ -10420,49 +10518,14 @@ public class MainModule extends XposedModule {
                 } catch (Throwable ignored) {
                 }
             }
-            activeDialog = null;
-            DIALOG_SHOWING.set(false);
-
-            // Pure framework AlertDialog: NO AppCompat dependency.
-            AlertDialog.Builder builder = new AlertDialog.Builder(owner, android.R.style.Theme_DeviceDefault_Dialog_Alert);
-            builder.setTitle(DIALOG_TEXT);
-            builder.setMessage("当前设备没有 root 权限，应用无法继续运行。");
-            builder.setCancelable(false); // no BACK-key dismissal
-            builder.setPositiveButton(OK_TEXT, new DialogInterface.OnClickListener() {
-                @Override
-                public void onClick(DialogInterface dialog, int which) {
-                    // Click callback is already on main thread; force-stop via full chain.
-                    performForceStop(owner);
-                }
-            });
-
-            AlertDialog dialog = builder.create();
-            dialog.setCancelable(false);
-            dialog.setCanceledOnTouchOutside(false); // clicking outside cannot dismiss
-            // Extra guard: explicitly consume BACK / ESC keys even if a ROM overrides cancelable flag.
-            dialog.setOnKeyListener(new DialogInterface.OnKeyListener() {
-                @Override
-                public boolean onKey(DialogInterface d, int keyCode, KeyEvent event) {
-                    return keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE
-                            || keyCode == KeyEvent.KEYCODE_MENU;
-                }
-            });
-            dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
-                @Override
-                public void onDismiss(DialogInterface d) {
-                    activeDialog = null;
-                    dialogOwnerActivity = null;
-                    DIALOG_SHOWING.set(false);
-                    // If somehow dismissed programmatically without OK while still blocked, bring it back.
-                    if (NO_ROOT_BLOCK.get() && !FORCE_STOPPING.get()) {
-                        requestDialogOnMainThread("unexpected-dismiss-repopup");
-                    }
-                }
-            });
-
-            dialog.show();
+            // Activity-anchored dialog: lives inside the transfer app's own window layer (so it hides
+            // when the app goes to background/home) while the Dialog.show/PopupWindow hooks keep it
+            // above any dialog/popup the app itself shows later.
+            AlertDialog dialog = buildRootBlockDialog(owner, owner);
+            showModuleDialog(dialog);
             activeDialog = dialog;
             dialogOwnerActivity = owner;
+            ROOT_DIALOG_OVERLAY = false;
             DIALOG_SHOWING.set(true);
             logStatic(Log.INFO, "[dialog] non-cancelable AlertDialog shown on Activity "
                     + owner.getClass().getName() + " (reason=" + reason + ")", null);
@@ -10479,6 +10542,105 @@ public class MainModule extends XposedModule {
         }
     }
 
+    /** Builds the non-cancelable root block dialog with the given context (application context for overlay). */
+    private static AlertDialog buildRootBlockDialog(Context ctx, final Activity owner) {
+        AlertDialog.Builder builder = new AlertDialog.Builder(ctx, android.R.style.Theme_DeviceDefault_Dialog_Alert);
+        builder.setTitle(DIALOG_TEXT);
+        builder.setMessage("当前设备没有 root 权限，应用无法继续运行。");
+        builder.setCancelable(false); // no BACK-key dismissal
+        builder.setPositiveButton(OK_TEXT, new DialogInterface.OnClickListener() {
+            @Override
+            public void onClick(DialogInterface dialog, int which) {
+                // Click callback is already on main thread; force-stop via full chain.
+                Activity cur = findBestActivityContext();
+                performForceStop(cur != null ? cur : owner);
+            }
+        });
+
+        AlertDialog dialog = builder.create();
+        dialog.setCancelable(false);
+        dialog.setCanceledOnTouchOutside(false); // clicking outside cannot dismiss
+        // Extra guard: explicitly consume BACK / ESC keys even if a ROM overrides cancelable flag.
+        dialog.setOnKeyListener(new DialogInterface.OnKeyListener() {
+            @Override
+            public boolean onKey(DialogInterface d, int keyCode, KeyEvent event) {
+                return keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE
+                        || keyCode == KeyEvent.KEYCODE_MENU;
+            }
+        });
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(DialogInterface d) {
+                activeDialog = null;
+                dialogOwnerActivity = null;
+                ROOT_DIALOG_OVERLAY = false;
+                DIALOG_SHOWING.set(false);
+                // If somehow dismissed programmatically without OK while still blocked, bring it back.
+                if (NO_ROOT_BLOCK.get() && !FORCE_STOPPING.get()) {
+                    requestDialogOnMainThread("unexpected-dismiss-repopup");
+                }
+            }
+        });
+        return dialog;
+    }
+
+    /** Makes the dialog window a system overlay so app dialogs/activities can never cover it. */
+    private static void applyOverlayWindowType(AlertDialog dialog) {
+        android.view.Window w = dialog.getWindow();
+        if (w == null) throw new IllegalStateException("dialog window is null");
+        w.setType(android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY);
+    }
+
+    /** Shows a dialog while telling the foreign-Dialog.show hook that this is a module dialog. */
+    private static void showModuleDialog(AlertDialog dialog) {
+        Boolean prev = MODULE_DIALOG_SHOWING.get();
+        MODULE_DIALOG_SHOWING.set(Boolean.TRUE);
+        try {
+            dialog.show();
+        } finally {
+            if (prev == null) MODULE_DIALOG_SHOWING.remove();
+            else MODULE_DIALOG_SHOWING.set(prev);
+        }
+    }
+
+    /**
+     * Called (posted on main thread) whenever the target app shows some other Dialog while one of
+     * our dialogs is visible. Overlay dialogs already stay above; non-overlay fallback dialogs are
+     * dismissed and immediately re-requested so the fresh window is re-added on top.
+     */
+    private static void reassertModuleDialogOnTop() {
+        try {
+            if (MODULE_DIALOG_SHOWING.get() != null) return;
+            AlertDialog root = activeDialog;
+            if (root != null && root.isShowing()) {
+                if (ROOT_DIALOG_OVERLAY) return; // system overlay stays above all app windows
+                if (NO_ROOT_BLOCK.get() && !FORCE_STOPPING.get()) {
+                    try {
+                        root.setOnDismissListener(null);
+                        root.dismiss();
+                    } catch (Throwable ignored) {
+                    }
+                    activeDialog = null;
+                    dialogOwnerActivity = null;
+                    ROOT_DIALOG_OVERLAY = false;
+                    DIALOG_SHOWING.set(false);
+                    requestDialogOnMainThread("reassert-top-after-foreign-dialog");
+                }
+                return;
+            }
+            AlertDialog risk = riskDialog;
+            if (risk != null && risk.isShowing()) {
+                if (RISK_DIALOG_OVERLAY) return;
+                if (!RISK_ACCEPTED_SESSION.get() && !FORCE_STOPPING.get() && !NO_ROOT_BLOCK.get()) {
+                    dismissRiskDialogSilently();
+                    requestRiskDisclaimerOnMainThread("reassert-top-after-foreign-dialog");
+                }
+            }
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[dialog] reassert-on-top failed", t);
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Risk disclaimer dialog (generic scope code; runs AFTER root-gate dialog check)
     // -------------------------------------------------------------------------
@@ -10491,6 +10653,7 @@ public class MainModule extends XposedModule {
             AlertDialog d = riskDialog;
             riskDialog = null;
             riskDialogOwnerActivity = null;
+            RISK_DIALOG_OVERLAY = false;
             if (d != null) {
                 d.setOnDismissListener(null);
                 if (d.isShowing()) d.dismiss();
@@ -10499,31 +10662,83 @@ public class MainModule extends XposedModule {
         }
     }
 
-    private static boolean isRiskAccepted(Context ctx) {
-        if (RISK_ACCEPTED_SESSION.get()) return true;
+    /** Root-side existence check of the global flag stored in the module app's data dir. */
+    private static boolean checkRiskAcceptedGlobalRoot() {
         try {
-            Context c = ctx != null ? ctx.getApplicationContext() : null;
-            if (c == null) return false;
-            boolean v = c.getSharedPreferences(RISK_PREFS_NAME, Context.MODE_PRIVATE)
-                    .getBoolean(RISK_PREF_ACCEPTED, false);
-            if (v) RISK_ACCEPTED_SESSION.set(true);
-            return v;
+            String cmd = "if [ -f " + shQuote(RISK_GLOBAL_FLAG_PATH) + " ]; then echo MTM_YES; else echo MTM_NO; fi";
+            SuResult r = suExec(cmd, 8000L);
+            if (r.out != null && r.out.contains("MTM_YES")) return true;
+            if (r.code != 0) {
+                SuResult r2 = suExecOneShot(cmd, 8000L);
+                return r2.out != null && r2.out.contains("MTM_YES");
+            }
+            return false;
         } catch (Throwable t) {
             return false;
         }
     }
 
+    /** Cached global flag check (root-backed). Populated early by preloadRiskAcceptedGlobal(). */
+    private static boolean isRiskAcceptedGlobal() {
+        int st = RISK_GLOBAL_STATE.get();
+        if (st == 1) return true;
+        if (st == 2) return false;
+        boolean ok = checkRiskAcceptedGlobalRoot();
+        RISK_GLOBAL_STATE.set(ok ? 1 : 2);
+        return ok;
+    }
+
+    /** Persists the global accepted flag into the module app's own data dir (async, root). */
+    private static void persistRiskAcceptedGlobal() {
+        Thread t = new Thread(() -> {
+            try {
+                String cmd = "D=/data/user/0/" + MODULE_PKG_NAME + "; mkdir -p $D/files 2>/dev/null; "
+                        + "echo 1 > " + shQuote(RISK_GLOBAL_FLAG_PATH) + "; "
+                        + "U=$(stat -c %u $D 2>/dev/null); "
+                        + "[ -n \"$U\" ] && chown -R \"$U:$U\" $D/files 2>/dev/null; "
+                        + "C=$(ls -dZ $D 2>/dev/null | awk '{print $1}'); "
+                        + "[ -n \"$C\" ] && chcon -R \"$C\" $D/files 2>/dev/null; "
+                        + "echo MTM_RISK_SAVED";
+                SuResult r = suExecOneShot(cmd, 10000L);
+                logStatic(Log.INFO, "[risk-dialog] persist global accepted flag rc=" + r.code
+                        + " out=" + (r.out == null ? "" : r.out.trim()), null);
+            } catch (Throwable t2) {
+                logStatic(Log.WARN, "[risk-dialog] persist global accepted flag failed", t2);
+            }
+        }, "mtm-risk-save");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** Preloads the global flag off the main thread right after hooks are installed. */
+    private static void preloadRiskAcceptedGlobal() {
+        Thread t = new Thread(() -> {
+            boolean ok = isRiskAcceptedGlobal();
+            if (ok) {
+                RISK_ACCEPTED_SESSION.set(true);
+                logStatic(Log.INFO, "[risk-dialog] global accepted flag found (module data dir)", null);
+            }
+        }, "mtm-risk-preload");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static boolean isRiskAccepted(Context ctx) {
+        if (RISK_ACCEPTED_SESSION.get()) return true;
+        // Only the global flag in the MODULE app's own data dir counts; legacy per-app
+        // SharedPreferences in scoped apps are intentionally ignored (clearing module data
+        // must make the disclaimer appear again for every scoped app).
+        if (isRiskAcceptedGlobal()) {
+            RISK_ACCEPTED_SESSION.set(true);
+            return true;
+        }
+        return false;
+    }
+
     private static void markRiskAccepted(Context ctx) {
         RISK_ACCEPTED_SESSION.set(true);
-        try {
-            Context c = ctx != null ? ctx.getApplicationContext() : null;
-            if (c != null) {
-                c.getSharedPreferences(RISK_PREFS_NAME, Context.MODE_PRIVATE)
-                        .edit().putBoolean(RISK_PREF_ACCEPTED, true).apply();
-            }
-        } catch (Throwable t) {
-            logStatic(Log.WARN, "[risk-dialog] failed to persist accepted flag", t);
-        }
+        RISK_GLOBAL_STATE.set(1);
+        persistRiskAcceptedGlobal();
     }
 
     /** Resolves the MODULE's own app label from module APK app_name resource (no hardcoded string). */
@@ -10625,12 +10840,13 @@ public class MainModule extends XposedModule {
             return;
         }
 
-        // Already showing on this foreground Activity -> nothing to do.
+        // Already showing -> nothing to do (overlay dialog survives Activity switches).
         AlertDialog showing = riskDialog;
-        if (showing != null && showing.isShowing() && riskDialogOwnerActivity == owner) {
+        if (showing != null && showing.isShowing()
+                && (RISK_DIALOG_OVERLAY || riskDialogOwnerActivity == owner)) {
             return;
         }
-        // Showing on an older Activity -> re-anchor onto current Activity (countdown continues).
+        // Showing on an older Activity -> dismiss and re-create on the current Activity (countdown continues).
         dismissRiskDialogSilently();
 
         try {
@@ -10642,57 +10858,13 @@ public class MainModule extends XposedModule {
                     + "恢复完成后请务必检查数据的完整性，建议提前备份重要数据。\n"
                     + "若您已充分了解并愿意承担上述风险，请等待倒计时结束后点击「确定」继续；若无法接受，请点击「退出」终止操作。";
 
-            AlertDialog.Builder builder = new AlertDialog.Builder(owner, android.R.style.Theme_DeviceDefault_Dialog_Alert);
-            builder.setTitle("风险提示与免责声明");
-            builder.setMessage(msg);
-            builder.setCancelable(false);
-            builder.setNegativeButton("退出", new DialogInterface.OnClickListener() {
-                @Override
-                public void onClick(DialogInterface dialog, int which) {
-                    dismissRiskDialogSilently();
-                    performForceStop(owner);
-                }
-            });
-            builder.setPositiveButton(OK_TEXT, new DialogInterface.OnClickListener() {
-                @Override
-                public void onClick(DialogInterface dialog, int which) {
-                    // Only clickable once countdown has finished (button is disabled until then).
-                    markRiskAccepted(appContext != null ? appContext : owner);
-                    dismissRiskDialogSilently();
-                }
-            });
-
-            final AlertDialog dialog = builder.create();
-            dialog.setCancelable(false);
-            dialog.setCanceledOnTouchOutside(false);
-            dialog.setOnKeyListener(new DialogInterface.OnKeyListener() {
-                @Override
-                public boolean onKey(DialogInterface d, int keyCode, KeyEvent event) {
-                    return keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE
-                            || keyCode == KeyEvent.KEYCODE_MENU;
-                }
-            });
-            dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
-                @Override
-                public void onDismiss(DialogInterface d) {
-                    android.os.CountDownTimer t = riskCountdownTimer;
-                    riskCountdownTimer = null;
-                    if (t != null) t.cancel();
-                    if (riskDialog == d) {
-                        riskDialog = null;
-                        riskDialogOwnerActivity = null;
-                    }
-                    // Re-show if dismissed abnormally without 确定 / 退出.
-                    if (!RISK_ACCEPTED_SESSION.get() && !FORCE_STOPPING.get()
-                            && !NO_ROOT_BLOCK.get() && !isRiskAccepted(appContext != null ? appContext : owner)) {
-                        requestRiskDisclaimerOnMainThread("risk-unexpected-dismiss");
-                    }
-                }
-            });
-
-            dialog.show();
+            // Activity-anchored dialog (part of the transfer app's own window layer): hides together
+            // with the app when going to home/recents, keeps above app dialogs/popups via hooks.
+            AlertDialog dialog = buildRiskDialog(owner, owner, msg);
+            showModuleDialog(dialog);
             riskDialog = dialog;
             riskDialogOwnerActivity = owner;
+            RISK_DIALOG_OVERLAY = false;
 
             final android.widget.Button okBtn = dialog.getButton(DialogInterface.BUTTON_POSITIVE);
             if (okBtn != null) {
@@ -10761,6 +10933,60 @@ public class MainModule extends XposedModule {
                 }, 400L);
             }
         }
+    }
+
+    /** Builds the risk disclaimer dialog (application context for overlay variant). */
+    private static AlertDialog buildRiskDialog(final Context ctx, final Activity owner, String msg) {
+        AlertDialog.Builder builder = new AlertDialog.Builder(ctx, android.R.style.Theme_DeviceDefault_Dialog_Alert);
+        builder.setTitle("风险提示与免责声明");
+        builder.setMessage(msg);
+        builder.setCancelable(false);
+        builder.setNegativeButton("退出", new DialogInterface.OnClickListener() {
+            @Override
+            public void onClick(DialogInterface dialog, int which) {
+                dismissRiskDialogSilently();
+                Activity cur = findBestActivityContext();
+                performForceStop(cur != null ? cur : owner);
+            }
+        });
+        builder.setPositiveButton(OK_TEXT, new DialogInterface.OnClickListener() {
+            @Override
+            public void onClick(DialogInterface dialog, int which) {
+                // Only clickable once countdown has finished (button is disabled until then).
+                markRiskAccepted(appContext != null ? appContext : owner);
+                dismissRiskDialogSilently();
+            }
+        });
+
+        final AlertDialog dialog = builder.create();
+        dialog.setCancelable(false);
+        dialog.setCanceledOnTouchOutside(false);
+        dialog.setOnKeyListener(new DialogInterface.OnKeyListener() {
+            @Override
+            public boolean onKey(DialogInterface d, int keyCode, KeyEvent event) {
+                return keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE
+                        || keyCode == KeyEvent.KEYCODE_MENU;
+            }
+        });
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(DialogInterface d) {
+                android.os.CountDownTimer t = riskCountdownTimer;
+                riskCountdownTimer = null;
+                if (t != null) t.cancel();
+                if (riskDialog == d) {
+                    riskDialog = null;
+                    riskDialogOwnerActivity = null;
+                    RISK_DIALOG_OVERLAY = false;
+                }
+                // Re-show if dismissed abnormally without 确定 / 退出.
+                if (!RISK_ACCEPTED_SESSION.get() && !FORCE_STOPPING.get()
+                        && !NO_ROOT_BLOCK.get() && !isRiskAccepted(appContext != null ? appContext : owner)) {
+                    requestRiskDisclaimerOnMainThread("risk-unexpected-dismiss");
+                }
+            }
+        });
+        return dialog;
     }
 
     private static Activity findBestActivityContext() {
@@ -10987,5 +11213,1077 @@ public class MainModule extends XposedModule {
             } catch (Throwable ignored) {
             }
         }
+    }
+
+    // =====================================================================
+    // Meizu 换机助手 (com.meizu.datamigration 12.1.1) adaptation
+    // =====================================================================
+
+    private static final String MEIZU_STATE_DIR = "/data/local/tmp/mtm_meizu_state";
+    private static final ThreadLocal<Boolean> MEIZU_FORCE_SYSAPP = new ThreadLocal<>();
+    private static final java.util.concurrent.atomic.AtomicLong MEIZU_RESTORED_BYTES =
+            new java.util.concurrent.atomic.AtomicLong();
+    /** Pretends every package is in AppConfig.dataWhitelist so all apps may transfer data. */
+    private static final List<String> MEIZU_ALL_DATA_WHITELIST = new java.util.AbstractList<String>() {
+        @Override
+        public String get(int index) {
+            throw new IndexOutOfBoundsException("index=" + index);
+        }
+
+        @Override
+        public int size() {
+            return 0;
+        }
+
+        @Override
+        public boolean contains(Object o) {
+            return o instanceof String;
+        }
+
+        @Override
+        public boolean containsAll(java.util.Collection<?> c) {
+            return true;
+        }
+    };
+
+    /**
+     * Meizu 换机助手 (upuphone bxmover engine) on a non-Flyme ROM:
+     *  - spoof Meizu/Flyme 11 + system-app flag so the app unlocks the full "新手机 / 旧手机" engine;
+     *  - replace the Flyme-only PackageManagerService extensions (staged slice backup/restore, clone copy,
+     *    restoreAndroidDataOwner, ...) with root file operations (MeizuRootHelper);
+     *  - replace silent package install/uninstall + permission/appops migration with root commands.
+     */
+    private void installMeizuCompatHooks(final ClassLoader loader) {
+        // --- 1. SysUtils device spoof: report Meizu Flyme 11 ---
+        try {
+            Class<?> su = Class.forName("com.upuphone.bxmover.base.common.utils.SysUtils", false, loader);
+            hookByName(su, "meizu.sys.isMeizu", "isMeizu", 0, chain -> Boolean.TRUE);
+            hookByName(su, "meizu.sys.isSupportFlyme", "isSupportFlyme", 0, chain -> Boolean.TRUE);
+            hookByName(su, "meizu.sys.isFlymeLiteOs", "isFlymeLiteOs", 0, chain -> Boolean.FALSE);
+            hookByName(su, "meizu.sys.getSystemType", "getSystemType", 0, chain -> Integer.valueOf(0));
+            hookByName(su, "meizu.sys.getMFlymeVersionMajor", "getMFlymeVersionMajor", 0, chain -> Integer.valueOf(11));
+            hookByName(su, "meizu.sys.getFlymeVersionMajor", "getFlymeVersionMajor", 0, chain -> Integer.valueOf(11));
+            hookByName(su, "meizu.sys.compareFlymeVersion", "compareFlymeVersion", 1, chain -> Integer.valueOf(1));
+            xlog(Log.INFO, "[meizu] SysUtils Meizu/Flyme spoof installed", null);
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] SysUtils spoof failed", t);
+        }
+        // HomeActivity only shows the "新手机" button when Services.isSysApp() is true.
+        try {
+            Class<?> svc = Class.forName("com.upuphone.bxmover.base.common.base.Services", false, loader);
+            hookByName(svc, "meizu.svc.isSysApp", "isSysApp", 0, chain -> Boolean.TRUE);
+            hookByName(svc, "meizu.svc.isBiggerThanF8", "isBiggerThanF8", 0, chain -> Boolean.TRUE);
+            xlog(Log.INFO, "[meizu] Services.isSysApp -> true", null);
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] Services spoof failed", t);
+        }
+        // --- 2. App size via StorageStats (needs PermissionUtils.isSysApp only inside loadAppInfo) ---
+        try {
+            Class<?> ac = Class.forName("com.upuphone.bxmover.migration.app.AppCollector", false, loader);
+            hookByName(ac, "meizu.size.loadAppInfo", "loadAppInfo", 4, chain -> {
+                Boolean prev = MEIZU_FORCE_SYSAPP.get();
+                MEIZU_FORCE_SYSAPP.set(Boolean.TRUE);
+                try {
+                    return chain.proceed();
+                } finally {
+                    if (prev == null) MEIZU_FORCE_SYSAPP.remove();
+                    else MEIZU_FORCE_SYSAPP.set(prev);
+                }
+            });
+            Class<?> pu = Class.forName("com.upuphone.bxmover.base.common.utils.PermissionUtils", false, loader);
+            hookByName(pu, "meizu.size.isSysApp", "isSysApp", 1, chain -> {
+                if (Boolean.TRUE.equals(MEIZU_FORCE_SYSAPP.get())) return Boolean.TRUE;
+                return chain.proceed();
+            });
+            xlog(Log.INFO, "[meizu] app-size StorageStats unlock installed", null);
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] app-size unlock failed", t);
+        }
+        // --- 2b. Drop the original dataWhitelist/dataBlacklist gate: every listed app is allowed to transfer data ---
+        try {
+            Class<?> appCfg = Class.forName("com.upuphone.bxmover.migration.app.AppConfig", false, loader);
+            hookByName(appCfg, "meizu.data.allApps", "getDataWhitelist", 0, chain -> MEIZU_ALL_DATA_WHITELIST);
+            hookByName(appCfg, "meizu.data.noBlacklist", "getDataBlacklist", 0,
+                    chain -> java.util.Collections.<String>emptyList());
+            xlog(Log.INFO, "[meizu] dataWhitelist bypass installed (all apps transfer data)", null);
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] dataWhitelist bypass failed", t);
+        }
+        // --- 3. Replace Flyme PackageManagerService extensions (com.upuphone.bxmover.migration.utils.j) ---
+        // 12.1.1 obfuscated method names: z1 watchDeath, m1 backupStaged, l1 restoreData, f1 cloneData,
+        // v1 restoreOwner, g1 recoveredSize, h1 totalSize, i1 interrupt, j1 removeRf, k1 reset,
+        // x1 captureLogStart, y1 captureLogStop, n1 clearSelf, o1 clearCache, p1 fixupDir, e1 powerWhitelist.
+        try {
+            Class<?> jc = Class.forName("com.upuphone.bxmover.migration.utils.j", false, loader);
+            hookByName(jc, "meizu.pm.watchDeath", "z1", 2, chain -> Boolean.TRUE);
+            hookByName(jc, "meizu.pm.backupStaged", "m1", 3, chain -> {
+                String src = String.valueOf(chain.getArg(0));
+                String dst = String.valueOf(chain.getArg(1));
+                int weight = 500;
+                Object w = chain.getArg(2);
+                if (w instanceof Number) weight = ((Number) w).intValue();
+                return Integer.valueOf(meizuSliceBackup(src, dst, weight));
+            });
+            hookByName(jc, "meizu.pm.restoreData", "l1", 2, chain -> {
+                String src = String.valueOf(chain.getArg(0));
+                String dst = String.valueOf(chain.getArg(1));
+                return Integer.valueOf(meizuSliceRestore(src, dst));
+            });
+            hookByName(jc, "meizu.pm.cloneData", "f1", 3, chain -> {
+                String src = String.valueOf(chain.getArg(1));
+                String dst = String.valueOf(chain.getArg(2));
+                meizuCloneCopy(src, dst);
+                return null;
+            });
+            hookByName(jc, "meizu.pm.restoreOwner", "v1", 3, chain -> {
+                String dir = String.valueOf(chain.getArg(1));
+                Object pkg = chain.getArg(2);
+                meizuFixOwner(dir, pkg instanceof String ? (String) pkg : null);
+                return null;
+            });
+            hookByName(jc, "meizu.pm.recoveredSize", "g1", 0, chain -> Long.valueOf(MEIZU_RESTORED_BYTES.get() / 1024L));
+            hookByName(jc, "meizu.pm.totalSize", "h1", 1, chain -> Long.valueOf(meizuPathSizeKb(String.valueOf(chain.getArg(0)))));
+            hookByName(jc, "meizu.pm.interrupt", "i1", 0, chain -> null);
+            hookByName(jc, "meizu.pm.removeRf", "j1", 1, chain -> null);
+            hookByName(jc, "meizu.pm.reset", "k1", 0, chain -> {
+                Thread th = new Thread(() -> suExec("rm -rf " + shQuote(MEIZU_STATE_DIR), 8000L), "mtm-meizu-reset");
+                th.setDaemon(true);
+                th.start();
+                return null;
+            });
+            hookByName(jc, "meizu.pm.captureLogStart", "x1", 1, chain -> null);
+            hookByName(jc, "meizu.pm.captureLogStop", "y1", 0, chain -> null);
+            hookByName(jc, "meizu.pm.clearSelf", "n1", 0, chain -> null);
+            hookByName(jc, "meizu.pm.clearCache", "o1", 1, chain -> null);
+            hookByName(jc, "meizu.pm.fixupDir", "p1", 3, chain -> {
+                Object f = chain.getArg(1);
+                if (f instanceof File) meizuFixOwner(((File) f).getAbsolutePath(), null);
+                return null;
+            });
+            hookByName(jc, "meizu.pm.powerWhitelist", "e1", 1, chain -> {
+                final String pkg = String.valueOf(chain.getArg(0));
+                Thread th = new Thread(() -> suExec("dumpsys deviceidle whitelist +" + pkg + " >/dev/null 2>&1", 8000L), "mtm-meizu-wl");
+                th.setDaemon(true);
+                th.start();
+                return null;
+            });
+            xlog(Log.INFO, "[meizu] Flyme PackageManager extension hooks installed", null);
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] Flyme PM hooks failed", t);
+        }
+        // --- 4. Root APK installer (of.j.B is bypassed) ---
+        try {
+            Class<?> qj = Class.forName("of.j", false, loader);
+            hookByName(qj, "meizu.install", "B", 2,
+                    chain -> meizuInstallApk(chain.getArg(0), chain.getArg(1), loader));
+            xlog(Log.INFO, "[meizu] root installer hook installed (of.j)", null);
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] installer hook failed", t);
+        }
+        // --- 5. Package uninstall (FlymeInstallerService binder does not exist) ---
+        try {
+            Class<?> pdh = Class.forName("com.upuphone.bxmover.migration.utils.PackageDeleteHelper", false, loader);
+            hookByName(pdh, "meizu.uninstall", "deletePackage", 1, chain ->
+                    Integer.valueOf(meizuRootUninstall(String.valueOf(chain.getArg(0)))));
+            hookByName(pdh, "meizu.uninstallAsUser", "deletePackageAsUser", 2, chain ->
+                    Integer.valueOf(meizuRootUninstall(String.valueOf(chain.getArg(0)))));
+            xlog(Log.INFO, "[meizu] root uninstall hook installed", null);
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] uninstall hook failed", t);
+        }
+        // --- 6. SMS write gate: skip default-SMS-role check (root WRITE_SMS appop granted) ---
+        try {
+            Class<?> smsB = Class.forName("com.upuphone.bxmover.migration.message.sms.b", false, loader);
+            hookByName(smsB, "meizu.sms.allow", "a", 3, chain -> Boolean.TRUE);
+            hookByName(smsB, "meizu.sms.roleHeld", "b", 1, chain -> Boolean.TRUE);
+            // Existing-SMS dedupe query: use the generic (non-Flyme) column set because the
+            // local telephony provider has no uuid / is_favorite columns.
+            hookByName(smsB, "meizu.sms.existing", "d", 2,
+                    chain -> chain.proceed(new Object[]{chain.getArg(0), Boolean.FALSE}));
+            // Strip Flyme-only extended columns from ContentValues before bulkInsert.
+            Class<?> uc = Class.forName("com.upuphone.bxmover.migration.utils.c", false, loader);
+            hookByName(uc, "meizu.sms.sanitizeInsert", "e1", 6, chain -> {
+                try {
+                    Object uri = chain.getArg(1);
+                    Object list = chain.getArg(2);
+                    if (uri != null && String.valueOf(uri).contains("sms") && list instanceof List) {
+                        meizuSanitizeSmsValues(chain.getArg(0), uri, (List<?>) list);
+                    }
+                } catch (Throwable ignored) {
+                }
+                return chain.proceed();
+            });
+            xlog(Log.INFO, "[meizu] sms write gate shim installed", null);
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] sms gate hook failed", t);
+        }
+        // --- 6b. When this device acts as the OLD phone (sender), hide the "系统设置" item ---
+        // NOTE: do NOT hook the shared "remote/local are system apps" gate (ae.b.p()):
+        // TypeSelectSender (sender/m) also uses it to build the selected app list (appList),
+        // and GroupSortBean uses it to keep app data sizes. Forcing it false left appList empty
+        // and only contacts/sms/calllog were sent. Instead strip the SETTING bean from the
+        // TypeSelect view model right before its displayTypeMap is rebuilt (typeselect.i.w()).
+        try {
+            Class<?> tsvm = Class.forName("com.upuphone.bxmover.business.boxing.widget.typeselect.i", false, loader);
+            hookByName(tsvm, "meizu.hideSettingItem", "w", 0, chain -> {
+                try {
+                    meizuStripSettingItem(chain.getThisObject());
+                } catch (Throwable ignored) {
+                }
+                return chain.proceed();
+            });
+            xlog(Log.INFO, "[meizu] sender system-settings item hidden", null);
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] hide setting item hook failed", t);
+        }
+        // --- 6c. Receiver: skip restoring all "系统设置" items and mark them failed ---
+        // The sender's SETTING category is migration.base.d.settingTypes:
+        // 10 alarm, 12 display, 13 browser, 14 wallpaper, 15 account, 16 mail, 18 wifi,
+        // 19 note, 20 sound_recorder, 21 gallery_hide, 22 scene_engine, 23 sos, 24 safebox, 39 desktop.
+        // RestoreService routes both single files (d.u1) and groups (d.v1) through MigrationManager;
+        // intercept there, never run the Flyme settings restore, and immediately report an error so
+        // the restore controller marks the item failed and moves on.
+        try {
+            Class<?> migD = Class.forName("com.upuphone.bxmover.migration.d", false, loader);
+            final Class<?> fileBeanCls = Class.forName("com.upuphone.bxmover.migration.base.FileBean", false, loader);
+            final Method getFileType = fileBeanCls.getMethod("getType");
+            hookByName(migD, "meizu.skipSetting.restoreFile", "u1", 3, chain -> {
+                int ft = -1;
+                try {
+                    Object v = getFileType.invoke(chain.getArg(0));
+                    if (v instanceof Integer) ft = ((Integer) v).intValue();
+                } catch (Throwable ignored) {
+                }
+                if (meizuIsSettingType(ft)) {
+                    logStatic(Log.INFO, "[meizu] skip setting restore (file) type=" + ft, null);
+                    meizuFailRestoreCallback(chain.getArg(1), 6, "数据类型不需要恢复");
+                    return null;
+                }
+                return chain.proceed();
+            });
+            hookByName(migD, "meizu.skipSetting.restoreGroup", "v1", 3, chain -> {
+                int ft = meizuGroupFirstFileType(chain.getArg(0), getFileType);
+                if (meizuIsSettingType(ft)) {
+                    logStatic(Log.INFO, "[meizu] skip setting restore (group) type=" + ft, null);
+                    meizuFailRestoreCallback(chain.getArg(1), 6, "数据类型不需要恢复");
+                    return null;
+                }
+                return chain.proceed();
+            });
+            xlog(Log.INFO, "[meizu] receiver setting-restore skip installed", null);
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] setting-restore skip hook failed", t);
+        }
+        // --- 7. Permission / appops migration via root ---
+        installMeizuPermissionShims(loader);
+        // --- 8. Extra appops for this package ---
+        Thread th = new Thread(() -> {
+            suExecOneShot("appops set " + MEIZU_PKG + " GET_USAGE_STATS allow >/dev/null 2>&1; "
+                    + "appops set " + MEIZU_PKG + " WRITE_SMS allow >/dev/null 2>&1; "
+                    + "appops set " + MEIZU_PKG + " MANAGE_EXTERNAL_STORAGE allow >/dev/null 2>&1", 20000L);
+        }, "mtm-meizu-appops");
+        th.setDaemon(true);
+        th.start();
+    }
+
+    /** Hooks every overload matching name+argCount (not just the first one). */
+    private void hookByNameAll(Class<?> cls, String id, String methodName, int paramCount,
+                               XposedInterface.Hooker hooker) {
+        try {
+            int n = 0;
+            for (Method m : cls.getDeclaredMethods()) {
+                if (!m.getName().equals(methodName) || m.getParameterCount() != paramCount) continue;
+                hook(m)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .setId("mtm:" + id + "#" + n)
+                        .intercept(hooker);
+                n++;
+            }
+            if (n == 0) {
+                logStatic(Log.WARN, "shim method not found: " + cls.getName() + "#" + methodName + "/" + paramCount, null);
+            } else {
+                logStatic(Log.INFO, "installed shim [" + id + "] x" + n + " on " + cls.getName() + "#" + methodName, null);
+            }
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "failed to install shim [" + id + "]", t);
+        }
+    }
+
+    /**
+     * Replaces the bundled permission-migration library's privileged PackageManager / AppOpsManager
+     * calls with root `pm grant|revoke` and `cmd appops set --uid` commands.
+     */
+    private void installMeizuPermissionShims(final ClassLoader loader) {
+        try {
+            // com.migrate.permission.a: static reflection helpers around PackageManager
+            Class<?> pa = Class.forName("com.migrate.permission.a", false, loader);
+            for (Method m : pa.getDeclaredMethods()) {
+                final Method fm = m;
+                try {
+                    int pc = m.getParameterCount();
+                    if (pc == 4 && Modifier.isStatic(m.getModifiers())) {
+                        Class<?>[] pt = m.getParameterTypes();
+                        if (pt[0] == PackageManager.class && pt[1] == String.class && pt[2] == UserHandle.class && pt[3] == String.class) {
+                            // getPermissionFlags(pm, pkg, user, perm)
+                            hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                                    .setId("mtm:meizu.perm.getFlags").intercept(chain -> Integer.valueOf(0));
+                        } else if (pt[0] == PackageManager.class && pt[1] == String.class && pt[2] == String.class && pt[3] == UserHandle.class) {
+                            // grantRuntimePermission(pm, pkg, perm, user)
+                            hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                                    .setId("mtm:meizu.perm.grant").intercept(chain -> {
+                                String pkg = String.valueOf(chain.getArg(1));
+                                String perm = String.valueOf(chain.getArg(2));
+                                int user = meizuUserHandleId(chain.getArg(3));
+                                suExec("pm grant --user " + user + " " + pkg + " " + perm + " >/dev/null 2>&1", 20000L);
+                                return null;
+                            });
+                        }
+                    } else if (pc == 6 && Modifier.isStatic(m.getModifiers())
+                            && m.getName().equals("a")) {
+                        // updatePermissionFlags(pm, pkg, perm, mask, value, user) -> root has no CLI, skip
+                        hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                                .setId("mtm:meizu.perm.updateFlags").intercept(chain -> null);
+                    } else if (pc == 4 && Modifier.isStatic(m.getModifiers())
+                            && m.getName().equals("b")) {
+                        // revokeRuntimePermission(pm, pkg, perm, user)
+                        hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                                .setId("mtm:meizu.perm.revoke").intercept(chain -> {
+                            String pkg = String.valueOf(chain.getArg(1));
+                            String perm = String.valueOf(chain.getArg(2));
+                            int user = meizuUserHandleId(chain.getArg(3));
+                            suExec("pm revoke --user " + user + " " + pkg + " " + perm + " >/dev/null 2>&1", 20000L);
+                            return null;
+                        });
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] permission helper class not found", t);
+        }
+        try {
+            // com.migrate.permission.d.a: AppOps helper
+            Class<?> oa = Class.forName("com.migrate.permission.d.a", false, loader);
+            for (Method m : oa.getDeclaredMethods()) {
+                try {
+                    int pc = m.getParameterCount();
+                    if (pc == 4 && m.getName().equals("a")) {
+                        // setUidMode(context, op, uid, mode)
+                        hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                                .setId("mtm:meizu.appop.setUidMode").intercept(chain -> {
+                            String op = String.valueOf(chain.getArg(1));
+                            Object uidObj = chain.getArg(2);
+                            Object modeObj = chain.getArg(3);
+                            int uid = uidObj instanceof Number ? ((Number) uidObj).intValue() : -1;
+                            int mode = modeObj instanceof Number ? ((Number) modeObj).intValue() : 3;
+                            meizuRootSetAppOp(uid, op, mode);
+                            return null;
+                        });
+                    } else if (pc == 3 && m.getName().equals("a")) {
+                        hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                                .setId("mtm:meizu.appop.category").intercept(chain -> null);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            xlog(Log.INFO, "[meizu] permission/appops root shims installed", null);
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] appops helper class not found", t);
+        }
+        // PermissionMigrateManager checks its own manifest permission before backup/restore.
+        try {
+            Class<?> pmCls = null;
+            try {
+                pmCls = Class.forName("android.app.ApplicationPackageManager", false, loader);
+            } catch (Throwable ignored) {
+            }
+            if (pmCls == null) {
+                try {
+                    pmCls = Class.forName("android.content.pm.PackageManager", false, loader);
+                } catch (Throwable ignored) {
+                }
+            }
+            if (pmCls != null) {
+                hookByNameAll(pmCls, "meizu.pmgr.checkPermission", "checkPermission", 2, chain -> {
+                    Object perm = chain.getArg(0);
+                    Object pkg = chain.getArg(1);
+                    if (MEIZU_PKG.equals(pkg) && perm instanceof String && meizuIsPrivilegedPermission((String) perm)) {
+                        return Integer.valueOf(PackageManager.PERMISSION_GRANTED);
+                    }
+                    return chain.proceed();
+                });
+            }
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] checkPermission shim failed", t);
+        }
+    }
+
+    private static boolean meizuIsPrivilegedPermission(String perm) {
+        return "android.permission.GRANT_RUNTIME_PERMISSIONS".equals(perm)
+                || "android.permission.REVOKE_RUNTIME_PERMISSIONS".equals(perm)
+                || "android.permission.MANAGE_APP_OPS_MODES".equals(perm)
+                || "android.permission.UPDATE_APP_OPS_STATS".equals(perm)
+                || "android.permission.WRITE_SECURE_SETTINGS".equals(perm)
+                || "android.permission.INSTALL_PACKAGES".equals(perm)
+                || "android.permission.DELETE_PACKAGES".equals(perm)
+                || "android.permission.FORCE_STOP_PACKAGES".equals(perm)
+                || "android.permission.READ_PRIVILEGED_PHONE_STATE".equals(perm)
+                || "android.permission.CHANGE_CONFIGURATION".equals(perm);
+    }
+
+    private static void meizuRootSetAppOp(int uid, String opName, int mode) {
+        if (uid < 0 || opName == null || opName.isEmpty()) return;
+        String ms = mode == 0 ? "allow" : mode == 1 ? "ignore" : mode == 2 ? "deny" : mode == 4 ? "foreground" : "default";
+        suExec("cmd appops set --uid " + uid + " " + opName + " " + ms + " >/dev/null 2>&1", 15000L);
+    }
+
+    private static int meizuUserHandleId(Object uh) {
+        if (uh == null) return 0;
+        try {
+            Method m = uh.getClass().getMethod("getIdentifier");
+            Object v = m.invoke(uh);
+            if (v instanceof Integer) return ((Integer) v).intValue();
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
+    private static Object meizuEnum(Class<?> enumCls, String name) {
+        try {
+            Object[] cs = enumCls.getEnumConstants();
+            if (cs != null) {
+                for (Object c : cs) {
+                    if (c instanceof Enum && name.equals(((Enum<?>) c).name())) return c;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static void meizuCallInstallCb(Object cb, String method, Object arg) {
+        if (cb == null) return;
+        try {
+            for (Method m : cb.getClass().getMethods()) {
+                if (!m.getName().equals(method)) continue;
+                if (arg == null && m.getParameterCount() == 0) {
+                    m.setAccessible(true);
+                    m.invoke(cb);
+                    return;
+                }
+                if (arg != null && m.getParameterCount() == 1 && m.getParameterTypes()[0].isInstance(arg)) {
+                    m.setAccessible(true);
+                    m.invoke(cb, arg);
+                    return;
+                }
+            }
+            logStatic(Log.WARN, "[meizu] installer callback not found: " + method, null);
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] installer callback " + method + " failed", t);
+        }
+    }
+
+    /** Replacement for of.j.B(Uri, md.b): silent root `pm install` of all APKs in the dir. */
+    private static Object meizuInstallApk(Object uriObj, final Object cbObj, final ClassLoader loader) {
+        Class<?> errClsTmp = null;
+        Class<?> stClsTmp = null;
+        try {
+            errClsTmp = Class.forName("md.a", false, loader);
+            stClsTmp = Class.forName("md.c", false, loader);
+        } catch (Throwable ignored) {
+        }
+        if (errClsTmp == null || stClsTmp == null) {
+            logStatic(Log.WARN, "[meizu] installer enums not found (md.a/md.c)", null);
+            return null;
+        }
+        final Class<?> ldA = errClsTmp;
+        final Class<?> ldC = stClsTmp;
+        String scheme = null;
+        String path = null;
+        try {
+            scheme = (String) uriObj.getClass().getMethod("getScheme").invoke(uriObj);
+            path = (String) uriObj.getClass().getMethod("getPath").invoke(uriObj);
+        } catch (Throwable ignored) {
+        }
+        if (!"file".equals(scheme) || path == null) {
+            logStatic(Log.WARN, "[meizu] install: unsupported uri scheme=" + scheme, null);
+            return meizuEnum(ldA, "SCHEME_UNKNOWN");
+        }
+        File apk = new File(path);
+        if (!apk.exists()) {
+            return meizuEnum(ldA, "PACKAGE_ERROR");
+        }
+        final List<String> apks = new ArrayList<>();
+        File parent = apk.getParentFile();
+        if (parent != null && parent.isDirectory()) {
+            File[] files = parent.listFiles();
+            if (files != null) {
+                java.util.Arrays.sort(files);
+                for (File f : files) {
+                    if (f.isFile() && f.getName().endsWith("apk")) apks.add(f.getAbsolutePath());
+                }
+            }
+        }
+        if (apks.isEmpty()) apks.add(path);
+
+        final Object stWriting = meizuEnum(ldC, "WRITING");
+        final Object stCommitting = meizuEnum(ldC, "COMMITTING");
+        final Object errInvalid = meizuEnum(ldA, "INVALID_APK");
+        final Object errConflict = meizuEnum(ldA, "CONFLICT");
+        final Object errBlocked = meizuEnum(ldA, "BLOCKED");
+        Thread th = new Thread(() -> {
+            try {
+                meizuCallInstallCb(cbObj, "onStatusChange", stWriting);
+                // Same mechanism as the original app's installer (PackageInstaller session with
+                // streamed APK bytes), only run as root so no user confirmation is required and
+                // nothing is copied: the root shell cats each APK from its original path straight
+                // into `pm install-write -S <size> ... -` via stdin.
+                StringBuilder cmd = new StringBuilder();
+                cmd.append("OUT=$(pm install-create -r -d --user 0 2>&1); echo \"$OUT\"; ");
+                cmd.append("SID=$(echo \"$OUT\" | sed -n 's/.*\\[\\([0-9]*\\)\\].*/\\1/p'); ");
+                cmd.append("if [ -z \"$SID\" ]; then echo MTM_FAIL=create; exit 1; fi; ");
+                cmd.append("FAIL=0; ");
+                java.util.HashSet<String> usedNames = new java.util.HashSet<>();
+                for (int i = 0; i < apks.size(); i++) {
+                    String p = apks.get(i);
+                    String name = new File(p).getName();
+                    if (!name.endsWith(".apk")) name = name + ".apk";
+                    if (!usedNames.add(name)) {
+                        name = (i + 1) + "_" + name;
+                        usedNames.add(name);
+                    }
+                    cmd.append("cat ").append(shQuote(p))
+                            .append(" | pm install-write -S \"$(stat -c %s ").append(shQuote(p))
+                            .append(")\" \"$SID\" ").append(shQuote(name))
+                            .append(" - 2>&1 || FAIL=1; ");
+                }
+                cmd.append("if [ \"$FAIL\" != \"0\" ]; then pm install-abandon \"$SID\" >/dev/null 2>&1; echo MTM_FAIL=write; exit 1; fi; ");
+                cmd.append("pm install-commit \"$SID\" 2>&1; RC=$?; echo MTM_COMMIT_RC=$RC; exit $RC");
+                meizuCallInstallCb(cbObj, "onStatusChange", stCommitting);
+                SuResult r = suExecOneShot(cmd.toString(), 600000L);
+                String out = r.out == null ? "" : r.out;
+                boolean ok = out.contains("MTM_COMMIT_RC=0");
+                boolean dupOk = out.contains("INSTALL_FAILED_VERSION_DOWNGRADE") || out.contains("INSTALL_FAILED_ALREADY_EXISTS");
+                logStatic(Log.INFO, "[meizu] root install " + apks + " rc=" + r.code + " out=" + meizuTrim(out), null);
+                if (ok || dupOk) {
+                    meizuCallInstallCb(cbObj, "onSuccess", null);
+                } else {
+                    Object err = out.contains("INSTALL_FAILED_VERSION_DOWNGRADE") || out.contains("INSTALL_FAILED_ALREADY_EXISTS")
+                            ? errConflict : out.contains("INSTALL_PARSE_FAILED") || out.contains("INSTALL_FAILED_INVALID_APK")
+                            ? errInvalid : out.contains("INSTALL_FAILED_USER_RESTRICTED") || out.contains("INSTALL_FAILED_VERIFICATION_FAILURE")
+                            ? errBlocked : errInvalid;
+                    meizuCallInstallCb(cbObj, "onFailure", err);
+                }
+            } catch (Throwable t) {
+                logStatic(Log.WARN, "[meizu] root install thread failed", t);
+                meizuCallInstallCb(cbObj, "onFailure", errInvalid);
+            }
+        }, "mtm-meizu-install");
+        th.setDaemon(true);
+        th.start();
+        return null;
+    }
+
+    private static int meizuRootUninstall(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return 0;
+        SuResult r = suExecOneShot("pm uninstall --user 0 " + shQuote(pkg) + " 2>&1", 60000L);
+        String out = r.out == null ? "" : r.out;
+        boolean ok = out.contains("Success");
+        logStatic(Log.INFO, "[meizu] uninstall pkg=" + pkg + " rc=" + r.code + " out=" + meizuTrim(out), null);
+        if (ok) return 1;
+        if (out.contains("not installed") || out.contains("Unknown package")) return 1;
+        return 0;
+    }
+
+    private static String meizuTrim(String s) {
+        if (s == null) return "";
+        s = s.replace('\n', ' ').trim();
+        return s.length() > 300 ? s.substring(0, 300) + "..." : s;
+    }
+
+    private static String meizuRunHelper(String args, long timeoutMs) {
+        String modApk = null;
+        try {
+            modApk = RootSmsWriter.class.getProtectionDomain().getCodeSource().getLocation().getPath();
+        } catch (Throwable ignored) {
+        }
+        if (modApk == null || !new File(modApk).exists()) {
+            Context ctx = appContext;
+            if (ctx != null) {
+                try {
+                    modApk = ctx.getPackageManager().getApplicationInfo("io.github.luoyangshovel.migratetome", 0).sourceDir;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        if (modApk == null || !new File(modApk).exists()) return "MTM_HELPER=NO_APK";
+        String helperApk = "/data/local/tmp/mtm_root_writer.apk";
+        String cmd = "mkdir -p " + shQuote(MEIZU_STATE_DIR) + "; "
+                + "if [ ! -f " + shQuote(helperApk) + " ] || [ \"$(stat -c %s " + shQuote(helperApk)
+                + " 2>/dev/null)\" != \"$(stat -c %s " + shQuote(modApk) + " 2>/dev/null)\" ]; then cp "
+                + shQuote(modApk) + " " + shQuote(helperApk) + "; chmod 644 " + shQuote(helperApk) + "; fi; "
+                + "app_process -Djava.class.path=" + shQuote(helperApk)
+                + " /system/bin io.github.luoyangshovel.migratetome.MeizuRootHelper " + args + " 2>&1";
+        SuResult sr = suExecOneShot(cmd, timeoutMs);
+        return sr.out == null ? "" : sr.out;
+    }
+
+    private static Long parseMarkerLong(String out, String key) {
+        if (out == null) return null;
+        for (String line : out.split("\n")) {
+            String s = line.trim();
+            if (s.startsWith(key)) {
+                try {
+                    return Long.valueOf(Long.parseLong(s.substring(key.length()).trim()));
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
+    private static int meizuSliceBackup(String src, String dst, int weightMb) {
+        try {
+            String stateFile = MEIZU_STATE_DIR + "/" + Integer.toHexString(src == null ? 0 : src.hashCode()) + ".state";
+            String out = meizuRunHelper("backup " + shQuote(src) + " " + shQuote(dst) + " " + weightMb + " " + shQuote(stateFile), 900000L);
+            Long code = parseMarkerLong(out, "MTM_SLICE=");
+            Long bytes = parseMarkerLong(out, "MTM_BYTES=");
+            int r = code != null ? code.intValue() : -1;
+            logStatic(Log.INFO, "[meizu] backupStaged src=" + src + " dst=" + dst + " weight=" + weightMb
+                    + " ret=" + r + " bytes=" + bytes + (r < 0 ? " out=" + meizuTrim(out) : ""), null);
+            return r;
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] backupStaged failed src=" + src, t);
+            return -1;
+        }
+    }
+
+    private static int meizuSliceRestore(String src, String dst) {
+        try {
+            String pkg = meizuDerivePkg(dst);
+            String out = meizuRunHelper("restore " + shQuote(src) + " " + shQuote(dst) + " " + shQuote(pkg == null ? "" : pkg), 900000L);
+            Long code = parseMarkerLong(out, "MTM_RESTORE=");
+            Long bytes = parseMarkerLong(out, "MTM_BYTES=");
+            if (bytes != null) MEIZU_RESTORED_BYTES.addAndGet(bytes.longValue());
+            int r = code != null ? code.intValue() : -1;
+            logStatic(Log.INFO, "[meizu] restoreData src=" + src + " dst=" + dst + " ret=" + r + " bytes=" + bytes
+                    + (r != 0 ? " out=" + meizuTrim(out) : ""), null);
+            return r;
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] restoreData failed dst=" + dst, t);
+            return -1;
+        }
+    }
+
+    private static void meizuCloneCopy(String src, String dst) {
+        try {
+            String pkg = meizuDerivePkg(dst);
+            String out = meizuRunHelper("copy " + shQuote(src) + " " + shQuote(dst) + " " + shQuote(pkg == null ? "" : pkg), 900000L);
+            Long code = parseMarkerLong(out, "MTM_COPY=");
+            logStatic(Log.INFO, "[meizu] cloneData src=" + src + " dst=" + dst + " ret=" + code, null);
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] cloneData failed src=" + src + " dst=" + dst, t);
+        }
+    }
+
+    // ------------------------------------------------------------------ SMS restore shims
+
+    private static volatile java.util.Set<String> meizuSmsColsCache;
+
+    private static java.util.Set<String> meizuSmsAllowedColumns(Object ctxObj, Object uriObj) {
+        java.util.Set<String> cols = meizuSmsColsCache;
+        if (cols != null) return cols;
+        java.util.HashSet<String> out = new java.util.HashSet<>();
+        try {
+            android.content.Context ctx = (android.content.Context) ctxObj;
+            android.net.Uri uri = (android.net.Uri) uriObj;
+            android.database.Cursor c = ctx.getContentResolver().query(uri, null, "1=0", null, null);
+            if (c != null) {
+                try {
+                    for (String n : c.getColumnNames()) {
+                        if (n != null) out.add(n);
+                    }
+                } finally {
+                    try {
+                        c.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (out.isEmpty()) {
+            java.util.Collections.addAll(out, "_id", "thread_id", "address", "person", "date", "date_sent",
+                    "protocol", "read", "status", "type", "reply_path_present", "subject", "body",
+                    "service_center", "locked", "sub_id", "error_code", "creator", "seen", "contains_otp");
+        }
+        meizuSmsColsCache = out;
+        return out;
+    }
+
+    /** Drops ContentValues keys that the local telephony provider's sms table does not have. */
+    private static void meizuSanitizeSmsValues(Object ctxObj, Object uriObj, List<?> list) {
+        try {
+            java.util.Set<String> cols = meizuSmsAllowedColumns(ctxObj, uriObj);
+            int removedFields = 0;
+            for (Object o : list) {
+                if (!(o instanceof android.content.ContentValues)) continue;
+                android.content.ContentValues cv = (android.content.ContentValues) o;
+                java.util.ArrayList<String> keys = new java.util.ArrayList<>(cv.keySet());
+                for (String k : keys) {
+                    if (!cols.contains(k)) {
+                        cv.remove(k);
+                        removedFields++;
+                    }
+                }
+            }
+            if (removedFields > 0) {
+                logStatic(Log.INFO, "[meizu] sms restore: stripped " + removedFields
+                        + " unsupported column(s) from " + list.size() + " rows", null);
+            }
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] sms sanitize failed", t);
+        }
+    }
+
+    /** Whether a restore fileType belongs to the sender's "系统设置" category (settingTypes). */
+    private static boolean meizuIsSettingType(int type) {
+        switch (type) {
+            case 10:
+            case 12:
+            case 13:
+            case 14:
+            case 15:
+            case 16:
+            case 18:
+            case 19:
+            case 20:
+            case 21:
+            case 22:
+            case 23:
+            case 24:
+            case 39:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static int meizuGroupFirstFileType(Object group, Method getType) {
+        if (group == null) return -1;
+        try {
+            Object entries = null;
+            try {
+                entries = group.getClass().getMethod("c").invoke(group);
+            } catch (Throwable ignored) {
+                for (java.lang.reflect.Field f : group.getClass().getDeclaredFields()) {
+                    try {
+                        f.setAccessible(true);
+                        Object v = f.get(group);
+                        if (v instanceof List) {
+                            entries = v;
+                            break;
+                        }
+                    } catch (Throwable ignored2) {
+                    }
+                }
+            }
+            if (entries instanceof List) {
+                List<?> l = (List<?>) entries;
+                if (!l.isEmpty()) {
+                    Object v = getType.invoke(l.get(0));
+                    if (v instanceof Integer) return ((Integer) v).intValue();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
+    }
+
+    /** Reports a restore failure to a migration.base.g / nd.g callback implementation. */
+    private static void meizuFailRestoreCallback(Object cb, int code, String msg) {
+        if (cb == null) return;
+        try {
+            ClassLoader cl = cb.getClass().getClassLoader();
+            for (String cn : new String[]{"com.upuphone.bxmover.migration.base.g", "nd.g"}) {
+                try {
+                    Class<?> itf = Class.forName(cn, false, cl);
+                    Method m = itf.getMethod("onError", int.class, String.class);
+                    m.invoke(cb, code, msg);
+                    return;
+                } catch (Throwable ignored) {
+                }
+            }
+            Method m = cb.getClass().getMethod("onError", int.class, String.class);
+            m.invoke(cb, code, msg);
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] fail restore callback error", t);
+        }
+    }
+
+    /**
+     * Removes the SETTING (系统设置) TypeSelectBean from the TypeSelect view model's typeList
+     * so the sender never offers the system-settings item, while keeping the shared
+     * "linked device is system app" gate intact for app-list / app-size logic.
+     */
+    private static void meizuStripSettingItem(Object vm) {
+        if (vm == null) return;
+        try {
+            Object listObj = null;
+            for (java.lang.reflect.Field f : vm.getClass().getDeclaredFields()) {
+                try {
+                    f.setAccessible(true);
+                    Object v = f.get(vm);
+                    if (v instanceof List) {
+                        listObj = v;
+                        break;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!(listObj instanceof List)) return;
+            List<?> list = (List<?>) listObj;
+            java.util.ArrayList<Object> victims = new java.util.ArrayList<>();
+            for (Object bean : list) {
+                if (bean == null) continue;
+                for (java.lang.reflect.Field bf : bean.getClass().getDeclaredFields()) {
+                    try {
+                        bf.setAccessible(true);
+                        Object fv = bf.get(bean);
+                        if (fv instanceof Enum && "SETTING".equals(((Enum<?>) fv).name())) {
+                            victims.add(bean);
+                            break;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            if (!victims.isEmpty()) {
+                try {
+                    list.removeAll(victims);
+                } catch (Throwable t) {
+                    for (Object b : victims) {
+                        try {
+                            list.remove(b);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                logStatic(Log.INFO, "[meizu] stripped SETTING item from sender type list, remaining=" + list.size(), null);
+            }
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] strip SETTING item failed", t);
+        }
+    }
+
+    private static void meizuFixOwner(String dir, String pkg) {
+        try {
+            if (dir == null || dir.isEmpty()) return;
+            if (pkg == null || pkg.isEmpty()) pkg = meizuDerivePkg(dir);
+            meizuRunHelper("chown " + shQuote(dir) + " " + shQuote(pkg == null ? "" : pkg), 60000L);
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] fixOwner failed dir=" + dir, t);
+        }
+    }
+
+    private static long meizuPathSizeKb(String path) {
+        try {
+            File f = new File(path);
+            if (f.exists() && f.canRead()) {
+                long[] total = new long[1];
+                meizuSumSize(f, total);
+                return total[0] / 1024L;
+            }
+        } catch (Throwable ignored) {
+        }
+        // Same algorithm as the one-shot helper / original app fallback (sum of file lengths),
+        // served by a warm root JVM (MeizuRootHelper "serve") instead of spawning app_process
+        // per package (~1.5s each -> the ~580-app list scan stalled on "数据加载中").
+        Long warm = meizuSizeViaServer(path);
+        if (warm != null) return warm.longValue();
+        try {
+            String out = meizuRunHelper("size " + shQuote(path), 60000L);
+            Long kb = parseMarkerLong(out, "MTM_SIZE=");
+            return kb != null ? kb.longValue() : 0L;
+        } catch (Throwable t) {
+            return 0L;
+        }
+    }
+
+    // ------------------------------------------------------------------ warm root size server
+
+    private static final Object MEIZU_SIZE_LOCK = new Object();
+    private static Process meizuSizeProc;
+    private static BufferedWriter meizuSizeIn;
+    private static LinkedBlockingQueue<String> meizuSizeLines;
+
+    private static boolean ensureMeizuSizeServer() {
+        try {
+            if (meizuSizeProc != null && meizuSizeProc.isAlive() && meizuSizeIn != null && meizuSizeLines != null) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        destroyMeizuSizeServer();
+        try {
+            String modApk = null;
+            try {
+                modApk = RootSmsWriter.class.getProtectionDomain().getCodeSource().getLocation().getPath();
+            } catch (Throwable ignored) {
+            }
+            if (modApk == null || !new File(modApk).exists()) {
+                Context ctx = appContext;
+                if (ctx != null) {
+                    try {
+                        modApk = ctx.getPackageManager()
+                                .getApplicationInfo("io.github.luoyangshovel.migratetome", 0).sourceDir;
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            if (modApk == null || !new File(modApk).exists()) return false;
+            final String helperApk = "/data/local/tmp/mtm_root_writer.apk";
+            String cmd = "mkdir -p " + shQuote(MEIZU_STATE_DIR) + "; "
+                    + "if [ ! -f " + shQuote(helperApk) + " ] || [ \"$(stat -c %s " + shQuote(helperApk)
+                    + " 2>/dev/null)\" != \"$(stat -c %s " + shQuote(modApk) + " 2>/dev/null)\" ]; then cp "
+                    + shQuote(modApk) + " " + shQuote(helperApk) + "; chmod 644 " + shQuote(helperApk) + "; fi; "
+                    + "exec app_process -Djava.class.path=" + shQuote(helperApk)
+                    + " /system/bin io.github.luoyangshovel.migratetome.MeizuRootHelper serve";
+            Process p = new ProcessBuilder("su", "-M", "-c", cmd).redirectErrorStream(true).start();
+            final BufferedWriter w = new BufferedWriter(new OutputStreamWriter(p.getOutputStream(), StandardCharsets.UTF_8));
+            final LinkedBlockingQueue<String> q = new LinkedBlockingQueue<>();
+            final java.io.BufferedReader rd = new java.io.BufferedReader(
+                    new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
+            Thread reader = new Thread(() -> {
+                try {
+                    String line;
+                    while ((line = rd.readLine()) != null) q.offer(line);
+                } catch (Throwable ignored) {
+                }
+            }, "mtm-meizu-size-reader");
+            reader.setDaemon(true);
+            reader.start();
+            meizuSizeProc = p;
+            meizuSizeIn = w;
+            meizuSizeLines = q;
+            logStatic(Log.INFO, "[meizu] warm root size server started", null);
+            return true;
+        } catch (Throwable t) {
+            logStatic(Log.WARN, "[meizu] warm root size server start failed", t);
+            destroyMeizuSizeServer();
+            return false;
+        }
+    }
+
+    private static void destroyMeizuSizeServer() {
+        try {
+            if (meizuSizeIn != null) {
+                try {
+                    meizuSizeIn.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            if (meizuSizeProc != null) {
+                try {
+                    meizuSizeProc.destroy();
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        meizuSizeProc = null;
+        meizuSizeIn = null;
+        meizuSizeLines = null;
+    }
+
+    private static Long meizuSizeViaServer(String path) {
+        synchronized (MEIZU_SIZE_LOCK) {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                if (!ensureMeizuSizeServer()) return null;
+                try {
+                    meizuSizeLines.clear();
+                    meizuSizeIn.write("size " + path);
+                    meizuSizeIn.write("\n");
+                    meizuSizeIn.flush();
+                    long deadline = android.os.SystemClock.elapsedRealtime() + 30000L;
+                    while (true) {
+                        long remain = deadline - android.os.SystemClock.elapsedRealtime();
+                        if (remain <= 0) {
+                            destroyMeizuSizeServer();
+                            break;
+                        }
+                        String line = meizuSizeLines.poll(remain, TimeUnit.MILLISECONDS);
+                        if (line == null) continue;
+                        if (line.startsWith("MTM_SIZE=")) {
+                            try {
+                                return Long.valueOf(Long.parseLong(line.substring("MTM_SIZE=".length()).trim()));
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        if (line.startsWith("MTM_HELPER_ERR=")) {
+                            destroyMeizuSizeServer();
+                            break;
+                        }
+                        // ignore app_process startup noise
+                    }
+                } catch (Throwable t) {
+                    destroyMeizuSizeServer();
+                }
+            }
+            return null;
+        }
+    }
+
+    private static void meizuSumSize(File f, long[] total) {
+        try {
+            if (f == null || !f.exists()) return;
+            try {
+                if (java.nio.file.Files.isSymbolicLink(f.toPath())) return;
+            } catch (Throwable ignored) {
+            }
+            if (f.isDirectory()) {
+                File[] kids = f.listFiles();
+                if (kids != null) {
+                    for (File k : kids) meizuSumSize(k, total);
+                }
+            } else {
+                total[0] += f.length();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String meizuDerivePkg(String path) {
+        if (path == null) return null;
+        try {
+            if (path.startsWith("/data/user/") || path.startsWith("/data/user_de/")) {
+                String[] parts = path.split("/");
+                return parts.length >= 5 ? parts[4] : null;
+            }
+            if (path.startsWith("/data/data/")) {
+                String[] parts = path.split("/");
+                return parts.length >= 4 ? parts[3] : null;
+            }
+            int i = path.indexOf("/Android/data/");
+            if (i >= 0) {
+                String r = path.substring(i + "/Android/data/".length());
+                int s = r.indexOf('/');
+                return s > 0 ? r.substring(0, s) : r;
+            }
+            i = path.indexOf("/Android/media/");
+            if (i >= 0) {
+                String r = path.substring(i + "/Android/media/".length());
+                int s = r.indexOf('/');
+                return s > 0 ? r.substring(0, s) : r;
+            }
+            i = path.indexOf("/Android/obb/");
+            if (i >= 0) {
+                String r = path.substring(i + "/Android/obb/".length());
+                int s = r.indexOf('/');
+                return s > 0 ? r.substring(0, s) : r;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 }

@@ -2,7 +2,7 @@
 
 简体中文 | [English](README_EN.md)
 
-Migrate To Me 是一个基于 [libxposed API 102](https://github.com/libxposed/api) 的 LSPosed 模块，用于解除各手机厂商换机应用在非本品牌设备上的系统限制。安装本模块后，已 root 的第三方品牌手机也可以使用这些换机应用完成跨品牌的数据迁移。
+Migrate To Me 是一个基于 libxposed API 102 的 LSPosed 模块，用于解除各手机厂商换机应用在非本品牌设备上的系统限制。安装本模块后，已 root 的第三方品牌手机也可以使用这些换机应用完成跨品牌的数据迁移。
 
 > [!WARNING]
 本项目唯一一个人类生成文件为README.md，其余文件均为AIGC。
@@ -19,6 +19,7 @@ Migrate To Me 是一个基于 [libxposed API 102](https://github.com/libxposed/a
 | 小米换机（com.miui.huanji） | 4.7.0.0（47000） |
 | 互传（com.vivo.easyshare） | 7.7.0.1（9700001） |
 | 荣耀换机克隆（com.hihonor.android.clone） | 162.0.1.300（1620001300） |
+| 换机助手（com.meizu.datamigration） | 12.1.1（12001001） |
 
 上表提及应用均为中国大陆版本，根据厂商系统差异可能与中国大陆以外版本存在无法配对或其他问题。
 

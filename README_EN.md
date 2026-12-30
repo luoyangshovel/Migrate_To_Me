@@ -19,6 +19,7 @@ The only human-written file in this project is README.md; all other files are AI
 | 小米换机 (Mi Mover, `com.miui.huanji`) | 4.7.0.0 (47000) |
 | 互传 (EasyShare, `com.vivo.easyshare`) | 7.7.0.1 (9700001) |
 | 荣耀换机克隆 (Honor Clone, `com.hihonor.android.clone`) | 162.0.1.300 (1620001300) |
+| 换机助手 (Meizu Data Migration, `com.meizu.datamigration`) | 12.1.1 (12001001) |
 
 The apps listed above are all Mainland China versions. Due to differences in vendor systems, versions outside Mainland China may have issues such as inability to pair.
 
