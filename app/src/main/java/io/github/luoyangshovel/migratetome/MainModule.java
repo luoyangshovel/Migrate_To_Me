@@ -6715,6 +6715,9 @@ public class MainModule extends XposedModule {
             }
 
             // AppOps special access + permission appops (idempotent; unknown ops ignored via 2>/dev/null).
+            // IMPORTANT: only SET ops that are not already allowed. `appops set <pkg> REQUEST_INSTALL_PACKAGES ...`
+            // makes ActivityManager kill the target process ("REQUEST_INSTALL_PACKAGES changed.") even when the
+            // value is unchanged; running it on every launch caused an endless restart/flash loop.
             String[] appOps = {
                     "MANAGE_EXTERNAL_STORAGE", "WRITE_SETTINGS", "GET_USAGE_STATS", "SYSTEM_ALERT_WINDOW",
                     "REQUEST_INSTALL_PACKAGES", "ACCESS_NOTIFICATION_POLICY",
@@ -6724,6 +6727,15 @@ public class MainModule extends XposedModule {
                     "READ_MEDIA_IMAGES", "READ_MEDIA_VIDEO", "READ_MEDIA_AUDIO",
                     "RUN_IN_BACKGROUND", "RUN_ANY_IN_BACKGROUND", "START_FOREGROUND"
             };
+            List<String> appOpsToSet = new ArrayList<>();
+            List<String> appOpsAlreadyAllowed = new ArrayList<>();
+            for (String op : appOps) {
+                if (isOwnAppOpAllowed(op)) {
+                    appOpsAlreadyAllowed.add(op);
+                } else {
+                    appOpsToSet.add(op);
+                }
+            }
 
             // Build parallel shell groups (3 pm-grant workers + 2 appops workers) so hundreds of
             // `pm`/`appops` invocations finish in a couple of seconds instead of serializing.
@@ -6732,7 +6744,7 @@ public class MainModule extends XposedModule {
             for (String p : toGrant) {
                 allCmds.add("pm grant " + pkg + " " + p + " >/dev/null 2>&1");
             }
-            for (String op : appOps) {
+            for (String op : appOpsToSet) {
                 allCmds.add("appops set " + pkg + " " + op + " allow >/dev/null 2>&1");
             }
             int workers = 5;
@@ -6764,10 +6776,45 @@ public class MainModule extends XposedModule {
             // One-shot root call: never hold the shared persistent ROOT_SHELL lock while granting.
             SuResult r = suExecOneShot(script.toString(), 90000L);
             logStatic(Log.INFO, "[root-grant] pkg=" + pkg + " pass=" + pass + " pendingPermsTried=" + toGrant.size()
-                    + " declared=" + permSet.size() + " exit=" + r.code + " out=" + (r.out == null ? "" : r.out.trim()), null);
+                    + " declared=" + permSet.size() + " appOpsSet=" + appOpsToSet + " appOpsAlreadyAllowed="
+                    + appOpsAlreadyAllowed.size() + " exit=" + r.code
+                    + " out=" + (r.out == null ? "" : r.out.trim()), null);
         } catch (Throwable t) {
             logStatic(Log.WARN, "[root-grant] pass failed", t);
         }
+    }
+
+    /**
+     * In-process AppOps check for the current (target) app's own uid. Never mutates state.
+     * Used to avoid re-running `appops set <pkg> REQUEST_INSTALL_PACKAGES allow`, which makes
+     * ActivityManager kill this very process even when the mode is already "allow".
+     */
+    private static boolean isOwnAppOpAllowed(String opName) {
+        try {
+            Context ctx = appContext;
+            if (ctx == null || opName == null) return false;
+            AppOpsManager aom = (AppOpsManager) ctx.getSystemService(Context.APP_OPS_SERVICE);
+            if (aom == null) return false;
+            int uid = android.os.Process.myUid();
+            String lower = opName.toLowerCase(java.util.Locale.ROOT);
+            java.util.List<String> candidates = new java.util.ArrayList<>();
+            candidates.add("android:" + lower);
+            // Legacy appops naming differences (e.g. ACCESS_NOTIFICATION_POLICY maps to access_notifications).
+            if ("ACCESS_NOTIFICATION_POLICY".equals(opName)) {
+                candidates.add("android:access_notifications");
+                candidates.add("ACCESS_NOTIFICATIONS");
+            }
+            candidates.add(opName);
+            candidates.add(lower);
+            for (String c : candidates) {
+                try {
+                    if (aom.checkOpNoThrow(c, uid, sActivePkg) == AppOpsManager.MODE_ALLOWED) return true;
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     private static PackageInfo parseApkArchiveInfo(Class<?> ppCls, Object self) {
@@ -9936,6 +9983,8 @@ public class MainModule extends XposedModule {
                                     {"android.permission.REQUEST_INSTALL_PACKAGES", "REQUEST_INSTALL_PACKAGES"}
                             };
                             for (String[] sp : special) {
+                                // Skip ops already allowed: `appops set ... REQUEST_INSTALL_PACKAGES` kills us.
+                                if (isOwnAppOpAllowed(sp[1])) continue;
                                 sh.append("appops set ").append(sActivePkg).append(' ').append(sp[1])
                                         .append(" allow >/dev/null 2>&1; ");
                             }
@@ -10210,10 +10259,12 @@ public class MainModule extends XposedModule {
     }
 
     /**
-     * Combined initial gate rule (per spec #3.2):
-     *   noRoot = moduleDetectedNoRoot || targetTb2DetectedNoRoot || targetQ30DetectedNoRoot
-     * If target's check was never observed/available (unknown), it does NOT count as "no root"
-     * (we never fabricate target failure). Module-side check runs unconditionally.
+     * Root gate. The module-side check is authoritative: it runs `su -c id` and only accepts a real
+     * uid=0 grant to this app, so it is reliable on Magisk/KernelSU where su lives in non-legacy
+     * paths such as /system_ext/bin/su. Target-side checks (tb2.a() legacy su path list, q30.s)
+     * are recorded for diagnostics only: tb2.a() only checks 8 old paths and false-negatives on
+     * modern Magisk, so it must NOT override a confirmed root grant (it previously caused a
+     * "没有 root 权限" false block on the test device).
      */
     private void tryDecideGate(String source, boolean forceFallback) {
         if (GATE_DECIDED.get()) {
@@ -10236,7 +10287,7 @@ public class MainModule extends XposedModule {
             boolean tb2NoRoot = Boolean.FALSE.equals(targetTb2HasRoot); // false verdict + observed => hit; null => not observed
             boolean q30NoRoot = Boolean.FALSE.equals(targetQ30HasRoot); // same for q30.s == false when observed
 
-            boolean noRoot = moduleNoRoot || tb2NoRoot || q30NoRoot;
+            boolean noRoot = moduleNoRoot;
             NO_ROOT_BLOCK.set(noRoot);
             GATE_DECIDED.set(true);
             GATE_DECIDED_LATCH.countDown();
@@ -10246,7 +10297,7 @@ public class MainModule extends XposedModule {
                     + "\n  moduleHasRoot=" + modHas + " (moduleNoRoot=" + moduleNoRoot + ")"
                     + "\n  targetTb2HasRoot=" + targetTb2HasRoot + " (observed=" + (targetTb2HasRoot != null) + ", tb2NoRoot=" + tb2NoRoot + ")"
                     + "\n  targetQ30HasRoot=" + targetQ30HasRoot + " (observed=" + (targetQ30HasRoot != null) + ", q30NoRoot=" + q30NoRoot + ")"
-                    + "\n  rule: noRoot = moduleNoRoot || tb2NoRoot || q30NoRoot -> " + noRoot
+                    + "\n  rule: noRoot = moduleNoRoot (target checks are diagnostics only) -> " + noRoot
                     + "\n  module evidence: " + modSummary, null);
 
             if (noRoot) {
