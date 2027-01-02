@@ -22,6 +22,8 @@ The only human-written file in this project is README.md; all other files are AI
 | 换机助手 (Meizu Data Migration, `com.meizu.datamigration`) | 12.1.1 (12001001) |
 | 华为手机克隆 (Huawei Phone Clone, `com.hicloud.android.clone`) | 14.5.0.810 (1410500810) |
 
+Installation packages of the compatible app versions can be downloaded from the separate repository [Migrate_To_Me_Apps](https://github.com/luoyangshovel/Migrate_To_Me_Apps).
+
 The apps listed above are all Mainland China versions. Due to vendor system differences, there may be issues such as inability to pair with versions outside Mainland China, or other problems.
 
 ## Requirements

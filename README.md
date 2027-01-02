@@ -22,6 +22,8 @@ Migrate To Me 是一个基于 libxposed API 102 的 LSPosed 模块，用于解�
 | 换机助手（com.meizu.datamigration） | 12.1.1（12001001） |
 | 华为手机克隆（com.hicloud.android.clone） | 14.5.0.810（1410500810） |
 
+适配版本的换机应用安装包可在独立仓库 [Migrate_To_Me_Apps](https://github.com/luoyangshovel/Migrate_To_Me_Apps) 中下载。
+
 上表提及应用均为中国大陆版本，根据厂商系统差异可能存在与中国大陆以外版本无法配对或其他问题。
 
 ## 环境要求
